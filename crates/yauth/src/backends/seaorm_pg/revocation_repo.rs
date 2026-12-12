@@ -1,6 +1,6 @@
+use sea_orm::Set;
 use sea_orm::prelude::*;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ConnectionTrait, Schema, Set};
 
 use super::entities::revocations;
 use super::sea_err;
@@ -21,19 +21,7 @@ impl SeaOrmRevocationRepo {
 
     async fn ensure_init(&self) -> Result<(), RepoError> {
         self.initialized
-            .get_or_try_init(|| async {
-                let schema = Schema::new(self.db.get_database_backend());
-                let stmt = schema
-                    .create_table_from_entity(revocations::Entity)
-                    .if_not_exists()
-                    .to_owned();
-                let builder = self.db.get_database_backend();
-                self.db
-                    .execute_unprepared(&builder.build(&stmt).to_string())
-                    .await
-                    .map_err(sea_err)?;
-                Ok(())
-            })
+            .get_or_try_init(|| super::ensure_table(&self.db, revocations::Entity))
             .await
             .map(|_| ())
     }

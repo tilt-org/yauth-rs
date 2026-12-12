@@ -15,6 +15,52 @@ pub mod entities;
 // Shared helpers from seaorm_common
 use crate::backends::seaorm_common::{opt_to_tz, sea_conflict, sea_err, to_tz};
 
+/// Create `entity`'s table unless it already resolves on the connection's
+/// `search_path`.
+///
+/// The ephemeral tables (rate limits, challenges, revocations) are created on
+/// first use. A bare `CREATE TABLE IF NOT EXISTS` is not enough for that:
+/// Postgres checks CREATE on the target schema *before* it looks for the
+/// table, so a deployment whose migrations already made these tables, and
+/// which connects as a rows-only role (no DDL), is refused on every first use.
+/// Probing with `to_regclass` first needs no privilege at all, and the DDL
+/// still runs, unchanged, wherever the table is genuinely missing.
+pub(super) async fn ensure_table<E: sea_orm::EntityTrait>(
+    db: &DatabaseConnection,
+    entity: E,
+) -> Result<(), crate::repo::RepoError> {
+    use sea_orm::{ConnectionTrait, Schema, Statement};
+
+    let backend = db.get_database_backend();
+    let name = match entity.schema_name() {
+        Some(schema) => format!("{schema}.{}", entity.table_name()),
+        None => entity.table_name().to_string(),
+    };
+    let present = db
+        .query_one_raw(Statement::from_sql_and_values(
+            backend,
+            "SELECT to_regclass($1) IS NOT NULL AS present",
+            [name.into()],
+        ))
+        .await
+        .map_err(sea_err)?
+        .map(|row| row.try_get::<bool>("", "present"))
+        .transpose()
+        .map_err(sea_err)?
+        .unwrap_or(false);
+    if present {
+        return Ok(());
+    }
+    let stmt = Schema::new(backend)
+        .create_table_from_entity(entity)
+        .if_not_exists()
+        .to_owned();
+    db.execute_unprepared(&backend.build(&stmt).to_string())
+        .await
+        .map_err(sea_err)?;
+    Ok(())
+}
+
 // Core repo modules (always compiled)
 mod audit_repo;
 mod challenge_repo;
@@ -192,5 +238,125 @@ fn build_repositories(db: &DatabaseConnection) -> Repositories {
         )),
         #[cfg(feature = "audit-export")]
         audit_outbox: Arc::new(crate::repo::StubAuditOutboxRepo::new("seaorm-pg")),
+    }
+}
+
+#[cfg(test)]
+mod ensure_table_tests {
+    //! The ephemeral tables must be usable by a role that holds rows only.
+    //!
+    //! Live: runs against `SEAORM_PG_DATABASE_URL` (or `DATABASE_URL`) and
+    //! self-skips without one, like `challenge_repo`'s claim tests. The
+    //! connection must be able to create schemas and roles.
+
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
+
+    use super::challenge_repo::SeaOrmChallengeRepo;
+    use super::rate_limit_repo::SeaOrmRateLimitRepo;
+    use super::revocation_repo::SeaOrmRevocationRepo;
+    use crate::repo::{ChallengeRepository, RateLimitRepository, RevocationRepository};
+
+    async fn single_connection() -> Option<DatabaseConnection> {
+        let url = std::env::var("SEAORM_PG_DATABASE_URL")
+            .or_else(|_| std::env::var("DATABASE_URL"))
+            .ok()?;
+        // One connection, so the session's `SET ROLE` and `search_path` hold
+        // for every statement the repositories run.
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(1)
+            .min_connections(1)
+            .sqlx_logging(false);
+        match Database::connect(opts).await {
+            Ok(db) => Some(db),
+            Err(e) => {
+                eprintln!("seaorm-pg connection failed: {e}, skipping");
+                None
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rows_only_role_uses_tables_that_already_exist() {
+        let Some(db) = single_connection().await else {
+            return;
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let schema = format!("yauth_rows_only_{nanos}");
+        let role = format!("yauth_rows_only_{nanos}");
+        let run = |sql: String| {
+            let db = db.clone();
+            async move { db.execute_unprepared(&sql).await }
+        };
+
+        // As the owner: a scratch schema holding the three tables, made the
+        // way a first use (or a migration) makes them.
+        run(format!("CREATE SCHEMA {schema}")).await.unwrap();
+        run(format!("SET search_path TO {schema}")).await.unwrap();
+        for result in [
+            super::ensure_table(&db, super::entities::rate_limits::Entity).await,
+            super::ensure_table(&db, super::entities::revocations::Entity).await,
+            super::ensure_table(&db, super::entities::challenges::Entity).await,
+        ] {
+            result.unwrap();
+        }
+        run(format!(
+            "CREATE ROLE {role} NOLOGIN;
+             GRANT USAGE ON SCHEMA {schema} TO {role};
+             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA {schema} TO {role};"
+        ))
+        .await
+        .unwrap();
+
+        // As the rows-only role: no CREATE on the schema.
+        run(format!("SET ROLE {role}")).await.unwrap();
+        let (task_db, task_schema) = (db.clone(), schema.clone());
+        let outcome = tokio::spawn(async move {
+            let db = task_db;
+            let schema = task_schema;
+            let run = |sql: String| {
+                let db = db.clone();
+                async move { db.execute_unprepared(&sql).await }
+            };
+            // The test bites: the bare DDL the repositories used to run is refused.
+            let bare = run(format!(
+                "CREATE TABLE IF NOT EXISTS {schema}.yauth_rate_limits (key text PRIMARY KEY)"
+            ))
+            .await
+            .expect_err("a rows-only role must not pass CREATE TABLE IF NOT EXISTS");
+            assert!(bare.to_string().contains("permission denied"), "{bare}");
+
+            let limits = SeaOrmRateLimitRepo::new(db.clone());
+            let result = limits.check_rate_limit("rows-only", 5, 60).await.unwrap();
+            assert!(result.allowed);
+
+            let revocations = SeaOrmRevocationRepo::new(db.clone());
+            revocations
+                .revoke_token("rows-only-jti", std::time::Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert!(revocations.is_token_revoked("rows-only-jti").await.unwrap());
+
+            let challenges = SeaOrmChallengeRepo::new(db.clone());
+            challenges
+                .set_challenge("rows-only", serde_json::json!({"n": 1}), 60)
+                .await
+                .unwrap();
+            assert_eq!(
+                challenges.get_challenge("rows-only").await.unwrap(),
+                Some(serde_json::json!({"n": 1}))
+            );
+        })
+        .await;
+        // Clean up whatever the assertions above decided.
+        run("RESET ROLE".into()).await.unwrap();
+        run(format!("DROP SCHEMA {schema} CASCADE; DROP ROLE {role}"))
+            .await
+            .unwrap();
+        if let Err(failed) = outcome {
+            std::panic::resume_unwind(failed.into_panic());
+        }
     }
 }
