@@ -562,4 +562,85 @@ mod tests {
         let parsed: AuthUser = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.display_name, None);
     }
+
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn db_error_during_session_validation_returns_503_not_401() {
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        struct FailingSessionOps;
+        impl crate::repo::sealed::Sealed for FailingSessionOps {}
+        impl crate::repo::SessionOpsRepository for FailingSessionOps {
+            fn create_session(
+                &self,
+                _: Uuid,
+                _: String,
+                _: Option<String>,
+                _: Option<String>,
+                _: std::time::Duration,
+            ) -> crate::repo::RepoFuture<'_, Uuid> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn validate_session(
+                &self,
+                _: &str,
+            ) -> crate::repo::RepoFuture<'_, Option<crate::domain::StoredSession>> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn delete_session(&self, _: &str) -> crate::repo::RepoFuture<'_, bool> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn delete_all_sessions_for_user(&self, _: Uuid) -> crate::repo::RepoFuture<'_, u64> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn delete_other_sessions_for_user(
+                &self,
+                _: Uuid,
+                _: &str,
+            ) -> crate::repo::RepoFuture<'_, u64> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+        }
+
+        let backend = crate::backends::memory::InMemoryBackend::new();
+        let builder = crate::YAuthBuilder::new(backend, crate::config::YAuthConfig::default());
+        #[cfg(feature = "bearer")]
+        let builder = builder.with_bearer(crate::config::BearerConfig {
+            jwt_secret: "test-secret-middleware-l5-4-regression".into(),
+            access_token_ttl: std::time::Duration::from_secs(900),
+            refresh_token_ttl: std::time::Duration::from_secs(86400),
+            audience: None,
+            #[cfg(feature = "asymmetric-jwt")]
+            signing_algorithm: Default::default(),
+            #[cfg(feature = "asymmetric-jwt")]
+            signing_key_pem: None,
+            #[cfg(feature = "asymmetric-jwt")]
+            kid: None,
+        });
+        let yauth = builder.build().await.expect("build yauth");
+        let mut state = yauth.into_state();
+        state.repos.session_ops = Arc::new(FailingSessionOps);
+
+        let app = Router::new()
+            .route("/protected", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ))
+            .with_state(state);
+
+        let req = axum::http::Request::builder()
+            .uri("/protected")
+            .header("cookie", "session=some-token")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "#952 L5-4: DB errors must return 503, not 401"
+        );
+    }
 }
