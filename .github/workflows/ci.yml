@@ -27,7 +27,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt --component clippy
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.1 --profile minimal --component rustfmt --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - uses: actions/setup-node@v4
@@ -102,13 +102,18 @@ jobs:
 
       - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.1 --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Run unit tests
         env:
           SQLX_OFFLINE: "true"
         run: cargo test --workspace --features full,all-backends --lib
+
+      - name: Run security & audit regression tests
+        env:
+          SQLX_OFFLINE: "true"
+        run: cargo test -p yauth --features full,all-backends --test audit_1043_remediations --test mfa_hardening --test password_reset_event
 
       - name: Run conformance tests (7 backends)
         env:
@@ -210,7 +215,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --component rustfmt --component clippy
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.1 --profile minimal --component rustfmt --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Format check
@@ -242,7 +247,7 @@ jobs:
 
       - name: Install Rust
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.99.1 --profile minimal
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - uses: actions/setup-python@v5

@@ -526,6 +526,7 @@ async fn ban_user(
     // delete sessions only; revoking refresh tokens here closes the gap where a
     // banned user could still mint a fresh access token from a live refresh
     // token before its next per-request gate.)
+    #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
     let deleted_sessions = session::delete_all_user_sessions(&state, id)
         .await
         .unwrap_or(0);
@@ -684,6 +685,7 @@ async fn suspend_user(
     })?;
 
     // Kill switch: terminate sessions + revoke refresh tokens now.
+    #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))]
     let deleted_sessions = session::delete_all_user_sessions(&state, id)
         .await
         .unwrap_or(0);

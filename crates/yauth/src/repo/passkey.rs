@@ -20,5 +20,12 @@ pub trait PasskeyRepository: sealed::Sealed + Send + Sync {
 
     fn update_last_used(&self, user_id: Uuid) -> RepoFuture<'_, ()>;
 
+    /// Persist an updated serialized WebAuthn credential (sign counter and
+    /// authenticator flags) and refresh `last_used_at` for that credential
+    /// row (security audit AUTH-10).
+    fn update_credential(&self, _id: Uuid, _credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()>;
 }

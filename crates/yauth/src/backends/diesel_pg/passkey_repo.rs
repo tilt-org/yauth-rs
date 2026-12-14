@@ -86,6 +86,23 @@ impl PasskeyRepository for DieselPasskeyRepo {
         })
     }
 
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let mut conn = get_conn(&self.pool).await?;
+            diesel::update(
+                yauth_webauthn_credentials::table.filter(yauth_webauthn_credentials::id.eq(id)),
+            )
+            .set((
+                yauth_webauthn_credentials::credential.eq(credential),
+                yauth_webauthn_credentials::last_used_at.eq(chrono::Utc::now().naive_utc()),
+            ))
+            .execute(&mut conn)
+            .await
+            .map_err(diesel_err)?;
+            Ok(())
+        })
+    }
+
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             let mut conn = get_conn(&self.pool).await?;

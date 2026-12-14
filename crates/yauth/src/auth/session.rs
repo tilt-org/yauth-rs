@@ -5,6 +5,17 @@ use super::crypto;
 use crate::config::BindingAction;
 use crate::state::YAuthState;
 
+/// Return `cookie_domain` only when it contains no characters that could inject
+/// additional `Set-Cookie` attributes (`;`, `\n`, `\r`, or space).
+pub(crate) fn sanitized_cookie_domain(state: &YAuthState) -> Option<&str> {
+    let domain = state.config.cookie_domain.domain()?;
+    let is_safe = !domain.contains(';')
+        && !domain.contains('\n')
+        && !domain.contains('\r')
+        && !domain.contains(' ');
+    is_safe.then_some(domain)
+}
+
 pub fn session_set_cookie(state: &YAuthState, token: &str, ttl: std::time::Duration) -> String {
     let max_age = ttl.as_secs();
     let mut cookie = format!(
@@ -14,16 +25,8 @@ pub fn session_set_cookie(state: &YAuthState, token: &str, ttl: std::time::Durat
     if state.config.secure_cookies {
         cookie.push_str("; Secure");
     }
-    if let Some(domain) = state.config.cookie_domain.domain() {
-        // Validate domain to prevent cookie attribute injection via semicolons,
-        // newlines, or other control characters in the domain value.
-        let is_safe = !domain.contains(';')
-            && !domain.contains('\n')
-            && !domain.contains('\r')
-            && !domain.contains(' ');
-        if is_safe {
-            cookie.push_str(&format!("; Domain={}", domain));
-        }
+    if let Some(domain) = sanitized_cookie_domain(state) {
+        cookie.push_str(&format!("; Domain={}", domain));
     }
     cookie
 }

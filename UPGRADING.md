@@ -19,6 +19,22 @@ existing database. This page records those column deltas per release.
 
 ---
 
+## Rust 1.99.1 alignment & #1043 security audit remediations
+
+* **Pinned toolchain:** `rust-toolchain.toml` pins Rust `1.99.1` (`minimal`, `rustfmt` + `clippy`) matching `tilt-org/frontend`, and `oauth2_server` internal helpers return `Result<_, Box<Response>>` for `clippy::result_large_err`.
+* **AUTH-1 (account pre-hijacking):** Duplicate `POST /register` against an existing **unverified** account re-checks `email_verified` after hashing, deletes prior verification tokens before replacing the stored password hash and display name, and then mails a fresh link. Magic-link verification of an unverified account follows the same re-check and delete-before-overwrite ordering when invalidating any pre-verification password.
+* **AUTH-3 (cross-challenge MFA brute force):** Failed `/mfa/verify` attempts now count per user across all challenges (10 failures in 15 min → 15 min MFA lockout answering HTTP 429 + `mfa_account_locked` audit log/warning).
+* **AUTH-8 (account-existence oracle via 423):** Unknown emails now track synthetic lockout state in the challenge store with the same threshold, backoff, and HTTP 423 response shape as registered accounts (using `attempt_window` TTL while unlocked with `lock_count == 0`, extending to `max_lockout_duration` once locked).
+* **AUTH-10 (WebAuthn sign counter & discoverable rate limit):** `PasskeyRepository::update_credential` persists `Passkey::update_credential(&auth_result)` after both discoverable and non-discoverable logins, and discoverable login rate limiting is keyed per client IP (`/64` for IPv6, reading the last hop across all `X-Forwarded-For` header lines) rather than globally.
+* **ADMIN-3 / ADMIN-8 / ADMIN-13 / ADMIN-16 (OAuth hardening):**
+  * `redirect_url` rejects ASCII control characters, requires exact normalized `(scheme, host, port)` origin equality against `trusted_origins`, stores the canonicalized `Url`, and appends `authenticated=true` via `Url::query_pairs_mut()` so fragments are preserved and parser differentials are neutralized.
+  * New OAuth users inherit the provider's verified status instead of hardcoding `email_verified: true`. Auto-linking an unknown `(provider, sub)` onto an existing user by email requires active/non-banned status, no prior link for that provider (`409 Conflict`), and verified emails on both sides (`403 Forbidden`); disable entirely with `YAuthBuilder::with_oauth_email_linking(false)`. For IdPs that omit `email_verified` from userinfo (such as Microsoft Entra ID), opt in per provider via `YAuthBuilder::with_oauth_trusted_email_providers(["entra"])` (explicit `email_verified: false` is never trusted).
+  * `OauthStateRepository::delete_expired` purges stale states in `store_state`, and `GET /oauth/{provider}/authorize` is rate-limited per IP `/64`.
+  * `/oauth/{provider}/authorize` and `/link` use PKCE S256 and set an `HttpOnly; SameSite=Lax` `yauth_oauth_state` cookie verified in constant time (and cleared) on both `GET` and `POST /oauth/{provider}/callback`.
+* **#952 L5-4 (middleware DB error semantics):** `auth_middleware` now returns HTTP `503 Service Unavailable` when session, Bearer JWT, or API-key validation fails with a backend `RepoError`, rather than falling through to `401 Unauthorized`.
+
+---
+
 ## Sealed TOTP secrets, Argon2id backup codes, async email, mail admission (this release)
 
 This release folds in the patch set that `tilt-org/frontend` carried on its vendored

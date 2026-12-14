@@ -896,21 +896,21 @@ async fn token_endpoint(
     match input.grant_type.as_str() {
         "authorization_code" => match handle_authorization_code_grant(&state, &input).await {
             Ok(resp) => resp.into_response(),
-            Err(e) => e,
+            Err(e) => *e,
         },
         "refresh_token" => match handle_oauth2_refresh_token(&state, &input).await {
             Ok(resp) => resp.into_response(),
-            Err(e) => e,
+            Err(e) => *e,
         },
         "urn:ietf:params:oauth:grant-type:device_code" => {
             match handle_device_code_grant(&state, &input).await {
                 Ok(resp) => resp.into_response(),
-                Err(e) => e,
+                Err(e) => *e,
             }
         }
         "client_credentials" => match handle_client_credentials_grant(&state, &input).await {
             Ok(resp) => resp.into_response(),
-            Err(e) => e,
+            Err(e) => *e,
         },
         _ => oauth2_error(
             StatusCode::BAD_REQUEST,
@@ -924,7 +924,7 @@ async fn token_endpoint(
 async fn handle_authorization_code_grant(
     state: &YAuthState,
     input: &TokenCodeRequest,
-) -> Result<impl IntoResponse, Response> {
+) -> Result<impl IntoResponse, Box<Response>> {
     let code = input.code.as_deref().ok_or_else(|| {
         oauth2_error(
             StatusCode::BAD_REQUEST,
@@ -996,7 +996,7 @@ async fn handle_authorization_code_grant(
             #[cfg(not(feature = "telemetry"))]
             vec![],
         );
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "Authorization code has already been used",
@@ -1007,7 +1007,7 @@ async fn handle_authorization_code_grant(
     let now_naive = Utc::now().naive_utc();
     if stored_code.expires_at < now_naive {
         crate::otel::add_event("oauth2_code_expired", vec![]);
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "Authorization code has expired",
@@ -1016,7 +1016,7 @@ async fn handle_authorization_code_grant(
 
     // Validate client_id matches
     if stored_code.client_id != client_id {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "Client ID mismatch",
@@ -1025,7 +1025,7 @@ async fn handle_authorization_code_grant(
 
     // Validate redirect_uri matches
     if stored_code.redirect_uri != redirect_uri {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "Redirect URI mismatch",
@@ -1034,7 +1034,7 @@ async fn handle_authorization_code_grant(
 
     // Validate PKCE code_verifier
     if stored_code.code_challenge_method != "S256" {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "Only S256 code challenge method is supported",
@@ -1044,7 +1044,7 @@ async fn handle_authorization_code_grant(
     let computed_challenge = pkce_s256_challenge(code_verifier);
     if computed_challenge != stored_code.code_challenge {
         crate::otel::add_event("oauth2_pkce_mismatch", vec![]);
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "PKCE verification failed",
@@ -1083,7 +1083,7 @@ async fn handle_authorization_code_grant(
         .ok_or_else(|| oauth2_error(StatusCode::BAD_REQUEST, "invalid_grant", "User not found"))?;
 
     if user.banned {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::FORBIDDEN,
             "access_denied",
             "Account suspended",
@@ -1223,7 +1223,7 @@ async fn handle_authorization_code_grant(
     #[cfg(not(feature = "bearer"))]
     {
         let _ = user;
-        Err::<Json<OAuth2TokenResponse>, _>(oauth2_error(
+        Err::<Json<OAuth2TokenResponse>, _>(oauth2_error_box(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "Bearer feature is required for OAuth2 token issuance",
@@ -1235,7 +1235,7 @@ async fn handle_authorization_code_grant(
 async fn handle_oauth2_refresh_token(
     state: &YAuthState,
     input: &TokenCodeRequest,
-) -> Result<impl IntoResponse, Response> {
+) -> Result<impl IntoResponse, Box<Response>> {
     let refresh_token_raw = input.refresh_token.as_deref().ok_or_else(|| {
         oauth2_error(
             StatusCode::BAD_REQUEST,
@@ -1285,7 +1285,7 @@ async fn handle_oauth2_refresh_token(
                 .refresh_tokens
                 .revoke_family(stored.family_id)
                 .await;
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
                 "Refresh token has been revoked",
@@ -1294,7 +1294,7 @@ async fn handle_oauth2_refresh_token(
 
         let now_naive = Utc::now().naive_utc();
         if stored.expires_at < now_naive {
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
                 "Refresh token has expired",
@@ -1337,7 +1337,7 @@ async fn handle_oauth2_refresh_token(
             })?;
 
         if user.banned {
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::FORBIDDEN,
                 "access_denied",
                 "Account suspended",
@@ -1404,7 +1404,7 @@ async fn handle_oauth2_refresh_token(
 
     #[cfg(not(feature = "bearer"))]
     {
-        Err::<Json<OAuth2TokenResponse>, _>(oauth2_error(
+        Err::<Json<OAuth2TokenResponse>, _>(oauth2_error_box(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "Bearer feature is required for OAuth2 token refresh",
@@ -2036,7 +2036,7 @@ async fn device_verify_post(
 async fn handle_device_code_grant(
     state: &YAuthState,
     input: &TokenCodeRequest,
-) -> Result<impl IntoResponse, Response> {
+) -> Result<impl IntoResponse, Box<Response>> {
     let device_code_raw = input.device_code.as_deref().ok_or_else(|| {
         oauth2_error(
             StatusCode::BAD_REQUEST,
@@ -2080,7 +2080,7 @@ async fn handle_device_code_grant(
         })?;
 
     if stored.client_id != client_id {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_grant",
             "Client ID mismatch",
@@ -2090,7 +2090,7 @@ async fn handle_device_code_grant(
     let now = Utc::now().fixed_offset();
     let now_naive = now.naive_utc();
     if stored.expires_at < now_naive {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "expired_token",
             "Device code has expired",
@@ -2106,7 +2106,7 @@ async fn handle_device_code_grant(
                 .device_codes
                 .update_interval(stored.id, stored.interval + 5)
                 .await;
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::BAD_REQUEST,
                 "slow_down",
                 "Polling too frequently, slow down",
@@ -2119,21 +2119,21 @@ async fn handle_device_code_grant(
 
     match stored.status.as_str() {
         "pending" => {
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::BAD_REQUEST,
                 "authorization_pending",
                 "The authorization request is still pending",
             ));
         }
         "denied" => {
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::BAD_REQUEST,
                 "access_denied",
                 "The user denied the authorization request",
             ));
         }
         "used" => {
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::BAD_REQUEST,
                 "invalid_grant",
                 "Device code has already been used",
@@ -2143,7 +2143,7 @@ async fn handle_device_code_grant(
             // Continue to issue tokens below
         }
         _ => {
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 "Unknown device code status",
@@ -2191,7 +2191,7 @@ async fn handle_device_code_grant(
         .ok_or_else(|| oauth2_error(StatusCode::BAD_REQUEST, "invalid_grant", "User not found"))?;
 
     if user.banned {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::FORBIDDEN,
             "access_denied",
             "Account suspended",
@@ -2294,7 +2294,7 @@ async fn handle_device_code_grant(
     #[cfg(not(feature = "bearer"))]
     {
         let _ = user;
-        Err::<Json<OAuth2TokenResponse>, _>(oauth2_error(
+        Err::<Json<OAuth2TokenResponse>, _>(oauth2_error_box(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "Bearer feature is required for OAuth2 token issuance",
@@ -2323,7 +2323,7 @@ async fn introspect_endpoint(
     )
     .await
     {
-        return e;
+        return *e;
     }
 
     let token = input.token.trim();
@@ -2468,7 +2468,7 @@ async fn revoke_endpoint(
     )
     .await
     {
-        return e;
+        return *e;
     }
 
     let token = input.token.trim();
@@ -2540,7 +2540,7 @@ async fn revoke_endpoint(
 async fn handle_client_credentials_grant(
     state: &YAuthState,
     input: &TokenCodeRequest,
-) -> Result<impl IntoResponse, Response> {
+) -> Result<impl IntoResponse, Box<Response>> {
     // Accept either `client_secret_post` OR `private_key_jwt` authentication.
     // The caller must supply exactly one — refuse requests that mix both.
     #[cfg(all(feature = "asymmetric-jwt", feature = "oauth2-server"))]
@@ -2553,7 +2553,7 @@ async fn handle_client_credentials_grant(
 
     #[cfg(all(feature = "asymmetric-jwt", feature = "oauth2-server"))]
     if using_assertion && input.client_secret.is_some() {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "client_secret must not be sent with client_assertion",
@@ -2574,7 +2574,7 @@ async fn handle_client_credentials_grant(
         }
         #[cfg(not(all(feature = "asymmetric-jwt", feature = "oauth2-server")))]
         {
-            return Err(oauth2_error(
+            return Err(oauth2_error_box(
                 StatusCode::BAD_REQUEST,
                 "unsupported_grant_type",
                 "private_key_jwt is not enabled on this server",
@@ -2618,7 +2618,7 @@ async fn handle_client_credentials_grant(
                 None,
             )
             .await;
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
             "Client is suspended",
@@ -2635,7 +2635,7 @@ async fn handle_client_credentials_grant(
         .collect::<Vec<_>>();
 
     if !grant_types.contains(&"client_credentials") {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "unauthorized_client",
             "Client is not authorized for the client_credentials grant type",
@@ -2653,7 +2653,7 @@ async fn handle_client_credentials_grant(
     if let Some(scope_str) = requested_scope {
         for s in scope_str.split_whitespace() {
             if !registered_scopes.contains(&s) {
-                return Err(oauth2_error(
+                return Err(oauth2_error_box(
                     StatusCode::BAD_REQUEST,
                     "invalid_scope",
                     &format!("Scope '{}' is not registered for this client", s),
@@ -2750,7 +2750,7 @@ async fn handle_client_credentials_grant(
 
     #[cfg(not(feature = "bearer"))]
     {
-        Err::<Json<OAuth2ClientCredentialsTokenResponse>, _>(oauth2_error(
+        Err::<Json<OAuth2ClientCredentialsTokenResponse>, _>(oauth2_error_box(
             StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
             "Bearer feature is required for client_credentials grant",
@@ -2766,7 +2766,7 @@ async fn authenticate_client(
     state: &YAuthState,
     client_id: Option<&str>,
     client_secret: Option<&str>,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     match (client_id, client_secret) {
         (Some(cid), Some(secret)) => {
             let client = lookup_client(state, cid)
@@ -2776,7 +2776,7 @@ async fn authenticate_client(
             if let Some(ref hash) = client.client_secret_hash
                 && !crypto::constant_time_eq(crypto::hash_token(secret).as_bytes(), hash.as_bytes())
             {
-                return Err(oauth2_error(
+                return Err(oauth2_error_box(
                     StatusCode::UNAUTHORIZED,
                     "invalid_client",
                     "Client authentication failed",
@@ -2798,7 +2798,7 @@ async fn authenticate_client_secret(
     state: &YAuthState,
     client_id: &str,
     client_secret: &str,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let client = lookup_client(state, client_id)
         .await
         .map_err(|e| e.into_response())?;
@@ -2823,7 +2823,7 @@ async fn authenticate_client_secret(
             #[cfg(not(feature = "telemetry"))]
             vec![],
         );
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
             "Client authentication failed",
@@ -2840,7 +2840,7 @@ async fn authenticate_client_secret(
 async fn authenticate_private_key_jwt(
     state: &YAuthState,
     assertion: &str,
-) -> Result<String, Response> {
+) -> Result<String, Box<Response>> {
     use jsonwebtoken::{Validation, decode, decode_header};
     use serde::Deserialize;
 
@@ -2871,7 +2871,7 @@ async fn authenticate_private_key_jwt(
         header.alg,
         jsonwebtoken::Algorithm::RS256 | jsonwebtoken::Algorithm::ES256
     ) {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_client",
             "client_assertion alg must be RS256 or ES256",
@@ -2939,7 +2939,7 @@ async fn authenticate_private_key_jwt(
         })?;
 
     if client.banned_at.is_some() {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
             "Client is suspended",
@@ -2962,7 +2962,7 @@ async fn authenticate_private_key_jwt(
     })?;
 
     if client_key.alg != header.alg {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
             "assertion alg does not match registered key",
@@ -2987,7 +2987,7 @@ async fn authenticate_private_key_jwt(
 
     let claims = data.claims;
     if claims.iss != claims.sub || claims.iss != iss {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::BAD_REQUEST,
             "invalid_client",
             "client_assertion iss/sub mismatch",
@@ -3004,7 +3004,7 @@ async fn authenticate_private_key_jwt(
         .await
         .unwrap_or(false)
     {
-        return Err(oauth2_error(
+        return Err(oauth2_error_box(
             StatusCode::UNAUTHORIZED,
             "invalid_client",
             "client_assertion has been replayed",
@@ -3295,6 +3295,12 @@ fn oauth2_error(status: StatusCode, error: &str, description: &str) -> Response 
         })),
     )
         .into_response()
+}
+
+/// Boxed variant of [`oauth2_error`] to keep internal `Result<_, Box<Response>>`
+/// error arms small (avoids `clippy::result_large_err` on 128B+ `Response`).
+fn oauth2_error_box(status: StatusCode, error: &str, description: &str) -> Box<Response> {
+    Box::new(oauth2_error(status, error, description))
 }
 
 // ---------------------------------------------------------------------------

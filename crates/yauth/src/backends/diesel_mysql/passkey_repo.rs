@@ -100,6 +100,24 @@ impl PasskeyRepository for MysqlPasskeyRepo {
             Ok(())
         })
     }
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let mut c = get_conn(&self.pool).await?;
+            let ids = uuid_to_str(id);
+            let cr = json_to_str(credential);
+            let now = chrono::Utc::now().naive_utc();
+            diesel::sql_query(
+                "UPDATE yauth_webauthn_credentials SET credential = ?, last_used_at = ? WHERE id = ?",
+            )
+            .bind::<diesel::sql_types::Text, _>(&cr)
+            .bind::<diesel::sql_types::Datetime, _>(&now)
+            .bind::<diesel::sql_types::Text, _>(&ids)
+            .execute(&mut *c)
+            .await
+            .map_err(diesel_err)?;
+            Ok(())
+        })
+    }
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             let mut c = get_conn(&self.pool).await?;

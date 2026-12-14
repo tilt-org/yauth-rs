@@ -265,4 +265,18 @@ impl OauthStateRepository for SqliteOauthStateRepo {
             }
         })
     }
+
+    fn delete_expired(&self) -> RepoFuture<'_, u64> {
+        Box::pin(async move {
+            let mut c = get_conn(&self.pool).await?;
+            let now_str = super::models::dt_to_str(chrono::Utc::now().naive_utc());
+            let deleted = diesel::delete(
+                yauth_oauth_states::table.filter(yauth_oauth_states::expires_at.le(&now_str)),
+            )
+            .execute(&mut *c)
+            .await
+            .map_err(diesel_err)?;
+            Ok(deleted as u64)
+        })
+    }
 }

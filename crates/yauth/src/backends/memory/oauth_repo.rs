@@ -172,4 +172,14 @@ impl OauthStateRepository for InMemoryOauthStateRepo {
             Ok(entry.filter(|s| s.expires_at > now))
         })
     }
+
+    fn delete_expired(&self) -> RepoFuture<'_, u64> {
+        Box::pin(async move {
+            let now = Utc::now().naive_utc();
+            let mut map = self.states.write().unwrap();
+            let before = map.len();
+            map.retain(|_, s| s.expires_at > now);
+            Ok((before - map.len()) as u64)
+        })
+    }
 }

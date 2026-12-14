@@ -1,7 +1,7 @@
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    http::{StatusCode, header::SET_COOKIE},
+    http::{HeaderMap, StatusCode, header::SET_COOKIE},
     response::IntoResponse,
     routing::{delete, get, post},
 };
@@ -10,6 +10,7 @@ use uuid::Uuid;
 use webauthn_rs::Webauthn;
 use webauthn_rs::prelude::*;
 
+use crate::auth::client_ip::rate_limit_ip_key;
 use crate::auth::session;
 use crate::config::PasskeyConfig;
 use crate::error::{ApiError, api_err};
@@ -51,8 +52,10 @@ impl YAuthPlugin for PasskeyPlugin {
                     "/passkey/login/begin",
                     post({
                         let wn = webauthn.clone();
-                        move |state: State<YAuthState>, body: Json<PasskeyLoginBeginRequest>| {
-                            login_begin(state, body, wn)
+                        move |state: State<YAuthState>,
+                              headers: HeaderMap,
+                              body: Json<PasskeyLoginBeginRequest>| {
+                            login_begin(state, headers, body, wn)
                         }
                     }),
                 )
@@ -277,6 +280,7 @@ pub struct PasskeyLoginBeginResponse {
 
 async fn login_begin(
     State(state): State<YAuthState>,
+    headers: HeaderMap,
     Json(input): Json<PasskeyLoginBeginRequest>,
     webauthn: Arc<Webauthn>,
 ) -> Result<Json<PasskeyLoginBeginResponse>, ApiError> {
@@ -368,10 +372,14 @@ async fn login_begin(
 
         (rcr, data)
     } else {
+        // Security audit AUTH-10: key discoverable passkey sign-in rate limits
+        // per client IP (/64 for IPv6) rather than one global bucket that any
+        // single caller could exhaust for everyone.
+        let ip_key = rate_limit_ip_key(&headers);
         if !state
             .repos
             .rate_limits
-            .check_rate_limit("passkey_login:discoverable", 10, 60)
+            .check_rate_limit(&format!("passkey_login:discoverable:{ip_key}"), 10, 60)
             .await
             .map(|r| r.allowed)
             .unwrap_or(true)
@@ -456,7 +464,7 @@ async fn login_finish(
         .cloned()
         .ok_or_else(|| api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error"))?;
 
-    let user_id = if discoverable {
+    let (user_id, auth_result, stored_creds) = if discoverable {
         let auth_state: DiscoverableAuthentication = serde_json::from_value(auth_state_json)
             .map_err(|e| {
                 crate::otel::record_error("deserialize_error", &e);
@@ -484,21 +492,21 @@ async fn login_finish(
         }
 
         let passkeys: Vec<Passkey> = creds
-            .into_iter()
-            .filter_map(|c| serde_json::from_value(c.credential).ok())
+            .iter()
+            .filter_map(|c| serde_json::from_value(c.credential.clone()).ok())
             .collect();
 
         let discoverable_keys: Vec<DiscoverableKey> =
             passkeys.into_iter().map(DiscoverableKey::from).collect();
 
-        let _auth_result = webauthn
+        let auth_result = webauthn
             .finish_discoverable_authentication(&input.credential, auth_state, &discoverable_keys)
             .map_err(|e| {
                 crate::otel::record_error("passkey_discoverable_auth_finish_error", &e);
                 api_err(StatusCode::UNAUTHORIZED, "Authentication failed")
             })?;
 
-        uid
+        (uid, auth_result, creds)
     } else {
         let user_id: Uuid = serde_json::from_value(
             challenge_data
@@ -514,18 +522,58 @@ async fn login_finish(
                 api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
             })?;
 
-        let _auth_result = webauthn
+        let auth_result = webauthn
             .finish_passkey_authentication(&input.credential, &auth_state)
             .map_err(|e| {
                 crate::otel::record_error("passkey_auth_finish_error", &e);
                 api_err(StatusCode::UNAUTHORIZED, "Authentication failed")
             })?;
 
-        user_id
+        let creds = match state.repos.passkeys.find_by_user_id(user_id).await {
+            Ok(creds) => creds,
+            Err(e) => {
+                crate::otel::record_error("passkey_credentials_lookup_failed", &e);
+                tracing::warn!(
+                    target: "yauth::passkey",
+                    user_id = %user_id,
+                    error = %e,
+                    "passkey_credentials_lookup_failed"
+                );
+                Vec::new()
+            }
+        };
+
+        (user_id, auth_result, creds)
     };
 
-    // Update last_used_at (best-effort)
-    let _ = state.repos.passkeys.update_last_used(user_id).await;
+    // Security audit AUTH-10: persist updated sign counter and authenticator
+    // flags back to the matching credential row so cloned authenticators are
+    // caught on subsequent authentications.
+    let mut updated_specific = false;
+    for row in stored_creds {
+        if let Ok(mut passkey) = serde_json::from_value::<Passkey>(row.credential)
+            && let Some(needs_update) = passkey.update_credential(&auth_result)
+        {
+            if needs_update && let Ok(updated_json) = serde_json::to_value(&passkey) {
+                if let Err(e) = state
+                    .repos
+                    .passkeys
+                    .update_credential(row.id, updated_json)
+                    .await
+                {
+                    crate::otel::record_error("passkey_credential_update_failed", &e);
+                } else {
+                    updated_specific = true;
+                }
+            }
+            break;
+        }
+    }
+
+    // Update last_used_at (best-effort) when update_credential did not already stamp it.
+    if !updated_specific {
+        let _ = state.repos.passkeys.update_last_used(user_id).await;
+    }
 
     let (token, _session_id) =
         session::create_session(&state, user_id, None, None, state.config.session_ttl)

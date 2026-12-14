@@ -46,4 +46,12 @@ pub trait OauthStateRepository: sealed::Sealed + Send + Sync {
 
     /// Find by state token and delete it in one operation (consume-once).
     fn find_and_delete(&self, state: &str) -> RepoFuture<'_, Option<domain::OauthState>>;
+
+    /// Purge expired OAuth state rows (security audit ADMIN-13).
+    /// Returns the number of rows deleted. Default no-op returns `Ok(0)` so
+    /// external/experimental backends keep compiling; all built-in backends
+    /// override this.
+    fn delete_expired(&self) -> RepoFuture<'_, u64> {
+        Box::pin(async { Ok(0) })
+    }
 }

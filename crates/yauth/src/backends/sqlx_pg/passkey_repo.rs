@@ -113,6 +113,22 @@ impl PasskeyRepository for SqlxPgPasskeyRepo {
         })
     }
 
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let now = naive_to_utc(chrono::Utc::now().naive_utc());
+            sqlx::query(
+                "UPDATE yauth_webauthn_credentials SET credential = $1, last_used_at = $2 WHERE id = $3",
+            )
+            .bind(credential)
+            .bind(now)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(sqlx_err)?;
+            Ok(())
+        })
+    }
+
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             sqlx::query!("DELETE FROM yauth_webauthn_credentials WHERE id = $1", id)

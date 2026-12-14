@@ -187,4 +187,16 @@ impl OauthStateRepository for SeaOrmOauthStateRepo {
             }
         })
     }
+
+    fn delete_expired(&self) -> RepoFuture<'_, u64> {
+        Box::pin(async move {
+            let now = Utc::now().fixed_offset();
+            let res = oauth_states::Entity::delete_many()
+                .filter(oauth_states::Column::ExpiresAt.lte(now))
+                .exec(&self.db)
+                .await
+                .map_err(sea_err)?;
+            Ok(res.rows_affected)
+        })
+    }
 }

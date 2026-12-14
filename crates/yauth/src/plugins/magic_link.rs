@@ -328,20 +328,101 @@ async fn verify_magic_link(
     };
 
     if !user_model.email_verified {
-        let changeset = crate::domain::UpdateUser {
-            email_verified: Some(true),
-            updated_at: Some(chrono::Utc::now().naive_utc()),
-            ..Default::default()
+        // Security audit AUTH-1 (account pre-hijacking): if a squatter
+        // pre-registered this unverified address with an attacker-chosen
+        // password and the real owner later proves inbox ownership via magic
+        // link, any pre-verification password must not survive into the
+        // verified account. Hash the replacement secret, re-check
+        // `email_verified` to guard against concurrent verification (TOCTOU),
+        // delete pending email verification tokens BEFORE overwriting the
+        // password, and then mark the user verified.
+        #[cfg(feature = "email-password")]
+        let still_unverified = {
+            let existing_pwd = state
+                .repos
+                .passwords
+                .find_by_user_id(user_model.id)
+                .await
+                .map_err(|e| {
+                    crate::otel::record_error("magic_link_password_check_failed", &e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                })?;
+            let replacement_hash = if existing_pwd.is_some() {
+                let unguessable = crypto::generate_token();
+                Some(
+                    crate::auth::password::hash_password(&unguessable)
+                        .await
+                        .map_err(|e| {
+                            crate::otel::record_error(
+                                "magic_link_password_invalidate_hash_failed",
+                                &e,
+                            );
+                            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                        })?,
+                )
+            } else {
+                None
+            };
+
+            let current = state
+                .repos
+                .users
+                .find_by_id(user_model.id)
+                .await
+                .map_err(|e| {
+                    crate::otel::record_error("db_error", &e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                })?
+                .ok_or_else(|| api_err(StatusCode::INTERNAL_SERVER_ERROR, "User not found"))?;
+
+            let still_unverified = !current.email_verified;
+            if still_unverified {
+                state
+                    .repos
+                    .email_verifications
+                    .delete_all_for_user(user_model.id)
+                    .await
+                    .map_err(|e| {
+                        crate::otel::record_error("magic_link_verifications_delete_failed", &e);
+                        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                    })?;
+
+                if let Some(password_hash) = replacement_hash {
+                    state
+                        .repos
+                        .passwords
+                        .upsert(crate::domain::NewPassword {
+                            user_id: user_model.id,
+                            password_hash,
+                        })
+                        .await
+                        .map_err(|e| {
+                            crate::otel::record_error("magic_link_password_invalidate_failed", &e);
+                            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                        })?;
+                }
+            }
+            still_unverified
         };
-        state
-            .repos
-            .users
-            .update(user_model.id, changeset)
-            .await
-            .map_err(|e| {
-                crate::otel::record_error("user_email_verified_update_failed", &e);
-                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-            })?;
+        #[cfg(not(feature = "email-password"))]
+        let still_unverified = true;
+
+        if still_unverified {
+            let changeset = crate::domain::UpdateUser {
+                email_verified: Some(true),
+                updated_at: Some(chrono::Utc::now().naive_utc()),
+                ..Default::default()
+            };
+            state
+                .repos
+                .users
+                .update(user_model.id, changeset)
+                .await
+                .map_err(|e| {
+                    crate::otel::record_error("user_email_verified_update_failed", &e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                })?;
+        }
     }
 
     let (session_token, _session_id) =

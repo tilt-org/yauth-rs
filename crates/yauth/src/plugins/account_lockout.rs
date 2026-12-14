@@ -88,7 +88,7 @@ async fn handle_login_failed(
     // Find user by email
     let user_id = match repos.users.find_by_email(email).await {
         Ok(Some(u)) => u.id,
-        Ok(None) => return EventResponse::Continue,
+        Ok(None) => return handle_unknown_email_login_failed(repos, config, email).await,
         Err(e) => {
             crate::otel::record_error("lockout_user_lookup_error", &e);
             return EventResponse::Continue;
@@ -226,6 +226,121 @@ async fn handle_login_failed(
                 locked_until.format("%Y-%m-%d %H:%M:%S UTC")
             ),
         };
+    }
+
+    EventResponse::Continue
+}
+
+/// Synthetic lockout tracker for unknown emails (security audit AUTH-8).
+///
+/// Mirrors [`handle_login_failed`]'s attempt window, threshold, exponential
+/// backoff, and HTTP 423 message shape using ephemeral challenge state keyed
+/// on a SHA-256 hash of the normalized address, so repeated failed logins for
+/// a non-existent email produce the same 401 → 423 progression as a real
+/// account and cannot be used as an account-existence oracle.
+async fn handle_unknown_email_login_failed(
+    repos: &Repositories,
+    config: &AccountLockoutConfig,
+    email: &str,
+) -> EventResponse {
+    let key = format!(
+        "lockout_unknown:{}",
+        crypto::hash_token(&email.trim().to_lowercase())
+    );
+    let now = Utc::now().fixed_offset();
+    let now_ts = now.timestamp();
+    let attempt_ttl = config.attempt_window.as_secs().max(60);
+    let state_ttl = attempt_ttl.max(config.max_lockout_duration.as_secs());
+
+    let existing = match repos.challenges.get_challenge(&key).await {
+        Ok(v) => v,
+        Err(e) => {
+            crate::otel::record_error("lockout_unknown_read_error", &e);
+            return EventResponse::Continue;
+        }
+    };
+
+    let mut failed_count = existing
+        .as_ref()
+        .and_then(|v| v.get("failed_count"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    let lock_count = existing
+        .as_ref()
+        .and_then(|v| v.get("lock_count"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    let locked_until_ts = existing
+        .as_ref()
+        .and_then(|v| v.get("locked_until"))
+        .and_then(serde_json::Value::as_i64);
+    let updated_at_ts = existing
+        .as_ref()
+        .and_then(|v| v.get("updated_at"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(now_ts);
+
+    if let Some(lu_ts) = locked_until_ts
+        && let Some(locked_until_fo) = chrono::DateTime::from_timestamp(lu_ts, 0)
+    {
+        let locked_until_fo = locked_until_fo.fixed_offset();
+        if now < locked_until_fo {
+            return EventResponse::Block {
+                status: 423,
+                message: format!(
+                    "Account is locked. Try again after {}.",
+                    locked_until_fo.format("%Y-%m-%d %H:%M:%S UTC")
+                ),
+            };
+        }
+        if config.auto_unlock {
+            failed_count = 0;
+        }
+    }
+
+    let window_start_ts = now_ts - config.attempt_window.as_secs() as i64;
+    let new_failed_count = if updated_at_ts < window_start_ts {
+        1
+    } else {
+        failed_count.saturating_add(1)
+    };
+
+    if new_failed_count >= config.max_failed_attempts {
+        let new_lock_count = lock_count.saturating_add(1);
+        let lockout_duration = calculate_lockout_duration(config, new_lock_count);
+        let locked_until = now + chrono::Duration::seconds(lockout_duration.as_secs() as i64);
+        let val = serde_json::json!({
+            "failed_count": new_failed_count,
+            "lock_count": new_lock_count,
+            "locked_until": locked_until.timestamp(),
+            "updated_at": now_ts,
+        });
+        if let Err(e) = repos.challenges.set_challenge(&key, val, state_ttl).await {
+            crate::otel::record_error("lockout_unknown_store_error", &e);
+            return EventResponse::Continue;
+        }
+        return EventResponse::Block {
+            status: 423,
+            message: format!(
+                "Account has been locked due to too many failed login attempts. Try again after {}.",
+                locked_until.format("%Y-%m-%d %H:%M:%S UTC")
+            ),
+        };
+    }
+
+    let record_ttl = if lock_count > 0 {
+        state_ttl
+    } else {
+        attempt_ttl
+    };
+    let val = serde_json::json!({
+        "failed_count": new_failed_count,
+        "lock_count": lock_count,
+        "locked_until": serde_json::Value::Null,
+        "updated_at": now_ts,
+    });
+    if let Err(e) = repos.challenges.set_challenge(&key, val, record_ttl).await {
+        crate::otel::record_error("lockout_unknown_store_error", &e);
     }
 
     EventResponse::Continue
@@ -776,5 +891,72 @@ mod tests {
         // lock_count 0 should use base duration
         let d = calculate_lockout_duration(&config, 0);
         assert_eq!(d, Duration::from_secs(300));
+    }
+
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn unknown_email_non_locked_uses_attempt_window_ttl_not_max_lockout() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingChallengeRepo {
+            store: Mutex<HashMap<String, serde_json::Value>>,
+            ttls: Mutex<Vec<u64>>,
+        }
+        impl crate::repo::sealed::Sealed for RecordingChallengeRepo {}
+        impl crate::repo::ChallengeRepository for RecordingChallengeRepo {
+            fn set_challenge(
+                &self,
+                key: &str,
+                value: serde_json::Value,
+                ttl_secs: u64,
+            ) -> crate::repo::RepoFuture<'_, ()> {
+                self.ttls.lock().unwrap().push(ttl_secs);
+                self.store.lock().unwrap().insert(key.to_string(), value);
+                Box::pin(async { Ok(()) })
+            }
+            fn get_challenge(
+                &self,
+                key: &str,
+            ) -> crate::repo::RepoFuture<'_, Option<serde_json::Value>> {
+                let v = self.store.lock().unwrap().get(key).cloned();
+                Box::pin(async move { Ok(v) })
+            }
+            fn delete_challenge(&self, key: &str) -> crate::repo::RepoFuture<'_, ()> {
+                self.store.lock().unwrap().remove(key);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let backend = crate::backends::memory::InMemoryBackend::new();
+        let mut repos = crate::repo::DatabaseBackend::repositories(&backend);
+        let recorder = Arc::new(RecordingChallengeRepo {
+            store: Mutex::new(HashMap::new()),
+            ttls: Mutex::new(Vec::new()),
+        });
+        repos.challenges = recorder.clone();
+
+        let config = test_config(); // attempt_window=900s, max_lockout_duration=86400s, max_failed_attempts=5
+
+        for attempt in 1..5 {
+            let resp =
+                handle_unknown_email_login_failed(&repos, &config, "ghost-ttl@example.com").await;
+            assert!(
+                matches!(resp, EventResponse::Continue),
+                "attempt {attempt} should continue"
+            );
+        }
+
+        // Attempts 1..4 (lock_count == 0, not locked) must persist with attempt_window (900s), not 24h.
+        assert_eq!(*recorder.ttls.lock().unwrap(), vec![900, 900, 900, 900]);
+
+        // Attempt 5 locks the unknown email and extends TTL to max_lockout_duration (86400s).
+        let resp =
+            handle_unknown_email_login_failed(&repos, &config, "ghost-ttl@example.com").await;
+        assert!(matches!(resp, EventResponse::Block { status: 423, .. }));
+        assert_eq!(
+            *recorder.ttls.lock().unwrap(),
+            vec![900, 900, 900, 900, 86400]
+        );
     }
 }

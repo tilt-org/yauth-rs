@@ -657,7 +657,9 @@ async fn list_webhook_deliveries(
 
 async fn update_webhook(
     State(state): State<YAuthState>,
-    Extension(admin): Extension<AuthUser>,
+    #[cfg_attr(not(feature = "telemetry"), allow(unused_variables))] Extension(admin): Extension<
+        AuthUser,
+    >,
     Path(id): Path<Uuid>,
     Json(input): Json<UpdateWebhookRequest>,
 ) -> Result<impl IntoResponse, ApiError> {

@@ -175,6 +175,7 @@ impl JwtUser {
     /// `organizations` feature is off this is a no-op and `self` is
     /// returned unchanged. Best-effort — repo errors are swallowed and
     /// surfaced as missing org claims, never as a token failure.
+    #[allow(unused_mut)]
     pub async fn with_active_org_for(mut self, state: &YAuthState) -> Self {
         #[cfg(feature = "organizations")]
         {
@@ -747,24 +748,41 @@ fn extract_jti_from_auth_header(headers: &HeaderMap, state: &YAuthState) -> Opti
 // ---------------------------------------------------------------------------
 
 pub async fn validate_jwt(token: &str, state: &YAuthState) -> Result<AuthUser, String> {
-    let token_data = crate::auth::signing::decode_jwt::<Claims>(token, state, &[])?;
+    validate_jwt_checked(token, state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Validate a user Bearer JWT while distinguishing credential rejection from
+/// repository/database faults (`#952 L5-4`).
+pub async fn validate_jwt_checked(
+    token: &str,
+    state: &YAuthState,
+) -> Result<AuthUser, crate::middleware::CredentialValidationError> {
+    use crate::middleware::CredentialValidationError;
+
+    let token_data = crate::auth::signing::decode_jwt::<Claims>(token, state, &[])
+        .map_err(CredentialValidationError::Invalid)?;
     let claims = token_data.claims;
 
-    // Check JTI revocation before accepting the token
+    // Check JTI revocation before accepting the token; fail with Db error on
+    // backend outage so auth_middleware returns 503 instead of failing open or 401.
     if state
         .repos
         .revocations
         .is_token_revoked(&claims.jti)
         .await
-        .unwrap_or(false)
+        .map_err(CredentialValidationError::Db)?
     {
-        return Err("Token has been revoked".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Token has been revoked".to_string(),
+        ));
     }
 
     let user_id: Uuid = claims
         .sub
         .parse()
-        .map_err(|_| "Invalid user ID in JWT".to_string())?;
+        .map_err(|_| CredentialValidationError::Invalid("Invalid user ID in JWT".to_string()))?;
 
     let scopes = claims
         .scope
@@ -776,8 +794,8 @@ pub async fn validate_jwt(token: &str, state: &YAuthState) -> Result<AuthUser, S
         .users
         .find_by_id(user_id)
         .await
-        .map_err(|e| format!("DB error during JWT validation: {}", e))?
-        .ok_or_else(|| "User not found".to_string())?;
+        .map_err(CredentialValidationError::Db)?
+        .ok_or_else(|| CredentialValidationError::Invalid("User not found".to_string()))?;
 
     // Per-request access-token gate (mirrors yauth-go bearer resolver): a
     // banned, globally suspended, or staged user cannot authenticate — even
@@ -785,7 +803,9 @@ pub async fn validate_jwt(token: &str, state: &YAuthState) -> Result<AuthUser, S
     // revoked by the lifecycle kill switch (only refresh tokens are), so this
     // re-check on every request is the instant-termination path for bearer auth.
     if !user.can_authenticate(chrono::Utc::now().naive_utc()) {
-        return Err("Account is not active".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Account is not active".to_string(),
+        ));
     }
 
     // Issue #89: lift the active-org claims off the JWT into AuthUser. We
@@ -835,24 +855,33 @@ pub async fn validate_jwt(token: &str, state: &YAuthState) -> Result<AuthUser, S
 /// validator re-decodes with the correct schema and rejects anything that
 /// doesn't match — a mis-dispatched token simply 401s.
 pub fn is_machine_token(token: &str) -> bool {
-    let mut parts = token.splitn(3, '.');
-    let Some(_header) = parts.next() else {
-        return false;
-    };
-    let Some(payload_b64) = parts.next() else {
-        return false;
-    };
-    let Some(_sig) = parts.next() else {
-        return false;
-    };
-    use base64::Engine;
-    let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
-        return false;
-    };
-    val.get("client_id").is_some() && val.get("email").is_none()
+    #[cfg(not(feature = "oauth2-server"))]
+    {
+        let _ = token;
+        false
+    }
+    #[cfg(feature = "oauth2-server")]
+    {
+        let mut parts = token.splitn(3, '.');
+        let Some(_header) = parts.next() else {
+            return false;
+        };
+        let Some(payload_b64) = parts.next() else {
+            return false;
+        };
+        let Some(_sig) = parts.next() else {
+            return false;
+        };
+        use base64::Engine;
+        let Ok(decoded) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64)
+        else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+            return false;
+        };
+        val.get("client_id").is_some() && val.get("email").is_none()
+    }
 }
 
 #[cfg(feature = "oauth2-server")]
@@ -878,16 +907,33 @@ pub async fn validate_jwt_as_client(
     token: &str,
     state: &YAuthState,
 ) -> Result<crate::middleware::MachineCaller, String> {
+    validate_jwt_as_client_checked(token, state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Validate a Client Credentials Bearer JWT while distinguishing credential
+/// rejection from repository/database faults (`#952 L5-4`).
+#[cfg(feature = "oauth2-server")]
+pub async fn validate_jwt_as_client_checked(
+    token: &str,
+    state: &YAuthState,
+) -> Result<crate::middleware::MachineCaller, crate::middleware::CredentialValidationError> {
+    use crate::middleware::CredentialValidationError;
+
     let token_data = crate::auth::signing::decode_jwt::<ClientCredentialsClaims>(
         token,
         state,
         &["exp", "sub", "jti"],
-    )?;
+    )
+    .map_err(CredentialValidationError::Invalid)?;
     let claims = token_data.claims;
 
     // sub and client_id must match — defense against sub/client_id split.
     if claims.client_id.is_empty() || claims.client_id != claims.sub {
-        return Err("Invalid client JWT: sub/client_id mismatch".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Invalid client JWT: sub/client_id mismatch".to_string(),
+        ));
     }
 
     // JTI revocation — same mechanism as user JWTs.
@@ -896,9 +942,11 @@ pub async fn validate_jwt_as_client(
         .revocations
         .is_token_revoked(&claims.jti)
         .await
-        .unwrap_or(false)
+        .map_err(CredentialValidationError::Db)?
     {
-        return Err("Token has been revoked".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Token has been revoked".to_string(),
+        ));
     }
 
     // Lookup the client to confirm it still exists. Deleted clients cannot
@@ -908,8 +956,8 @@ pub async fn validate_jwt_as_client(
         .oauth2_clients
         .find_by_client_id(&claims.client_id)
         .await
-        .map_err(|e| format!("DB error during JWT validation: {}", e))?
-        .ok_or_else(|| "Client not found".to_string())?;
+        .map_err(CredentialValidationError::Db)?
+        .ok_or_else(|| CredentialValidationError::Invalid("Client not found".to_string()))?;
 
     // A client whose grants were revoked post-issuance should not retain access.
     let allows_client_credentials = client
@@ -922,14 +970,18 @@ pub async fn validate_jwt_as_client(
         })
         .unwrap_or(false);
     if !allows_client_credentials {
-        return Err("Client is not authorized for client_credentials".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Client is not authorized for client_credentials".to_string(),
+        ));
     }
 
     // M4 kill switch rejects outstanding tokens, not just future issuance —
     // otherwise a compromised credential keeps working for its full TTL.
     #[cfg(all(feature = "admin", feature = "oauth2-server"))]
     if client.banned_at.is_some() {
-        return Err("Client is suspended".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Client is suspended".to_string(),
+        ));
     }
 
     let scopes: Vec<String> = claims

@@ -249,4 +249,16 @@ impl OauthStateRepository for SqlxMysqlOauthStateRepo {
             }
         })
     }
+
+    fn delete_expired(&self) -> RepoFuture<'_, u64> {
+        Box::pin(async move {
+            let now = chrono::Utc::now().naive_utc();
+            let res = sqlx::query("DELETE FROM yauth_oauth_states WHERE expires_at <= ?")
+                .bind(now)
+                .execute(&self.pool)
+                .await
+                .map_err(sqlx_err)?;
+            Ok(res.rows_affected())
+        })
+    }
 }
