@@ -121,6 +121,24 @@ impl PasskeyRepository for SqlxSqlitePasskeyRepo {
         })
     }
 
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let id_str = id.to_string();
+            let credential_str = credential.to_string();
+            let now = dt_to_str(chrono::Utc::now().naive_utc());
+            sqlx::query(
+                "UPDATE yauth_webauthn_credentials SET credential = ?, last_used_at = ? WHERE id = ?",
+            )
+            .bind(credential_str)
+            .bind(now)
+            .bind(id_str)
+            .execute(&self.pool)
+            .await
+            .map_err(sqlx_err)?;
+            Ok(())
+        })
+    }
+
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             let id_str = id.to_string();

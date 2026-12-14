@@ -120,6 +120,23 @@ impl PasskeyRepository for SqlxMysqlPasskeyRepo {
         })
     }
 
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let id_str = id.to_string();
+            let now = chrono::Utc::now().naive_utc();
+            sqlx::query(
+                "UPDATE yauth_webauthn_credentials SET credential = ?, last_used_at = ? WHERE id = ?",
+            )
+            .bind(credential)
+            .bind(now)
+            .bind(id_str)
+            .execute(&self.pool)
+            .await
+            .map_err(sqlx_err)?;
+            Ok(())
+        })
+    }
+
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             let id_str = id.to_string();

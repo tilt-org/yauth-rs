@@ -79,6 +79,23 @@ impl PasskeyRepository for SeaOrmPasskeyRepo {
         })
     }
 
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let credential_str = serde_json::to_string(&credential).unwrap_or_default();
+            passkeys::Entity::update_many()
+                .col_expr(passkeys::Column::Credential, Expr::value(credential_str))
+                .col_expr(
+                    passkeys::Column::LastUsedAt,
+                    Expr::value(chrono::Utc::now().fixed_offset()),
+                )
+                .filter(passkeys::Column::Id.eq(id.to_string()))
+                .exec(&self.db)
+                .await
+                .map_err(sea_err)?;
+            Ok(())
+        })
+    }
+
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             passkeys::Entity::delete_many()

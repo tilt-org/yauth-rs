@@ -120,6 +120,25 @@ impl PasskeyRepository for LibsqlPasskeyRepo {
             Ok(())
         })
     }
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let mut c = get_conn(&self.pool).await?;
+            let ids = uuid_to_str(id);
+            let cr = json_to_str(credential);
+            let now = dt_to_str(chrono::Utc::now().naive_utc());
+            diesel::update(
+                yauth_webauthn_credentials::table.filter(yauth_webauthn_credentials::id.eq(&ids)),
+            )
+            .set((
+                yauth_webauthn_credentials::credential.eq(&cr),
+                yauth_webauthn_credentials::last_used_at.eq(&now),
+            ))
+            .execute(&mut *c)
+            .await
+            .map_err(diesel_err)?;
+            Ok(())
+        })
+    }
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             let mut c = get_conn(&self.pool).await?;

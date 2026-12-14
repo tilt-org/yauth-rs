@@ -202,16 +202,7 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
-    let request_ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(',').next().unwrap_or("").trim().to_string())
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.to_string())
-        });
+    let request_ip = crate::auth::client_ip::extract_client_ip(&headers);
     let request_ua = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
@@ -253,14 +244,30 @@ pub async fn auth_middleware(
                         req.extensions_mut().insert(Principal::User(user_id));
                         return next.run(req).await;
                     }
-                    Err(e) => {
+                    Err(LookupUserError::NotFound) => {}
+                    Err(LookupUserError::Db(e)) => {
+                        // #952 L5-4: a database failure while authenticating a
+                        // valid session is a backend availability fault (503),
+                        // never an unauthenticated 401 that would log out users
+                        // or hide a DB outage.
                         crate::otel::record_error("user_lookup_failed", &e);
+                        return api_err(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "Authentication service temporarily unavailable",
+                        )
+                        .into_response();
                     }
                 }
             }
             Ok(None) => {}
             Err(e) => {
+                // #952 L5-4: session validation backend/DB error → 503, not 401.
                 crate::otel::record_error("session_validation_error", &e);
+                return api_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Authentication service temporarily unavailable",
+                )
+                .into_response();
             }
         }
     }
@@ -333,6 +340,11 @@ pub async fn auth_middleware(
     api_err(StatusCode::UNAUTHORIZED, "Authentication required").into_response()
 }
 
+enum LookupUserError {
+    NotFound,
+    Db(crate::repo::RepoError),
+}
+
 /// Loads the user and reports whether they may currently authenticate.
 ///
 /// Returns `(AuthUser, can_authenticate)`. `can_authenticate` is `false` when
@@ -345,14 +357,14 @@ async fn lookup_user(
     state: &YAuthState,
     user_id: Uuid,
     method: AuthMethod,
-) -> Result<(AuthUser, bool), String> {
+) -> Result<(AuthUser, bool), LookupUserError> {
     let user = state
         .repos
         .users
         .find_by_id(user_id)
         .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "User not found".to_string())?;
+        .map_err(LookupUserError::Db)?
+        .ok_or(LookupUserError::NotFound)?;
 
     let can_authenticate = user.can_authenticate(chrono::Utc::now().naive_utc());
 

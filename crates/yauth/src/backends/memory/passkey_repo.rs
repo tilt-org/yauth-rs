@@ -73,6 +73,18 @@ impl PasskeyRepository for InMemoryPasskeyRepo {
         })
     }
 
+    fn update_credential(&self, id: Uuid, credential: serde_json::Value) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let now = Utc::now().naive_utc();
+            let mut map = self.passkeys.write().unwrap();
+            if let Some(p) = map.get_mut(&id) {
+                p.credential = credential;
+                p.last_used_at = Some(now);
+            }
+            Ok(())
+        })
+    }
+
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             let mut map = self.passkeys.write().unwrap();
