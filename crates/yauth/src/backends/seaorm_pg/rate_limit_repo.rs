@@ -1,6 +1,6 @@
 use sea_orm::prelude::*;
 use sea_orm::sea_query::OnConflict;
-use sea_orm::{ConnectionTrait, DbErr, QuerySelect, Schema, Set, TransactionTrait};
+use sea_orm::{DbErr, QuerySelect, Set, TransactionTrait};
 
 use super::entities::rate_limits;
 use super::sea_err;
@@ -22,19 +22,7 @@ impl SeaOrmRateLimitRepo {
 
     async fn ensure_init(&self) -> Result<(), RepoError> {
         self.initialized
-            .get_or_try_init(|| async {
-                let schema = Schema::new(self.db.get_database_backend());
-                let stmt = schema
-                    .create_table_from_entity(rate_limits::Entity)
-                    .if_not_exists()
-                    .to_owned();
-                let builder = self.db.get_database_backend();
-                self.db
-                    .execute_unprepared(&builder.build(&stmt).to_string())
-                    .await
-                    .map_err(sea_err)?;
-                Ok(())
-            })
+            .get_or_try_init(|| super::ensure_table(&self.db, rate_limits::Entity))
             .await
             .map(|_| ())
     }

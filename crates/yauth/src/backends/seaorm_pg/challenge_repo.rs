@@ -1,6 +1,6 @@
 use sea_orm::prelude::*;
 use sea_orm::sea_query::{Expr, ExprTrait, OnConflict};
-use sea_orm::{ConnectionTrait, Insert, Schema, Set, UpdateMany};
+use sea_orm::{Insert, Set, UpdateMany};
 
 use super::entities::challenges;
 use super::sea_err;
@@ -21,19 +21,7 @@ impl SeaOrmChallengeRepo {
 
     async fn ensure_init(&self) -> Result<(), RepoError> {
         self.initialized
-            .get_or_try_init(|| async {
-                let schema = Schema::new(self.db.get_database_backend());
-                let stmt = schema
-                    .create_table_from_entity(challenges::Entity)
-                    .if_not_exists()
-                    .to_owned();
-                let builder = self.db.get_database_backend();
-                self.db
-                    .execute_unprepared(&builder.build(&stmt).to_string())
-                    .await
-                    .map_err(sea_err)?;
-                Ok(())
-            })
+            .get_or_try_init(|| super::ensure_table(&self.db, challenges::Entity))
             .await
             .map(|_| ())
     }
