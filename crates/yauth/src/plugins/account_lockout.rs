@@ -88,7 +88,7 @@ async fn handle_login_failed(
     // Find user by email
     let user_id = match repos.users.find_by_email(email).await {
         Ok(Some(u)) => u.id,
-        Ok(None) => return EventResponse::Continue,
+        Ok(None) => return handle_unknown_email_login_failed(repos, config, email).await,
         Err(e) => {
             crate::otel::record_error("lockout_user_lookup_error", &e);
             return EventResponse::Continue;
@@ -226,6 +226,119 @@ async fn handle_login_failed(
                 locked_until.format("%Y-%m-%d %H:%M:%S UTC")
             ),
         };
+    }
+
+    EventResponse::Continue
+}
+
+/// Synthetic lockout tracker for unknown emails (security audit AUTH-8).
+///
+/// Mirrors [`handle_login_failed`]'s attempt window, threshold, exponential
+/// backoff, and HTTP 423 message shape using ephemeral challenge state keyed
+/// on a SHA-256 hash of the normalized address, so repeated failed logins for
+/// a non-existent email produce the same 401 → 423 progression as a real
+/// account and cannot be used as an account-existence oracle.
+async fn handle_unknown_email_login_failed(
+    repos: &Repositories,
+    config: &AccountLockoutConfig,
+    email: &str,
+) -> EventResponse {
+    let key = format!(
+        "lockout_unknown:{}",
+        crypto::hash_token(&email.trim().to_lowercase())
+    );
+    let now = Utc::now().fixed_offset();
+    let now_ts = now.timestamp();
+    let state_ttl = config
+        .attempt_window
+        .as_secs()
+        .max(config.max_lockout_duration.as_secs())
+        .max(60);
+
+    let existing = match repos.challenges.get_challenge(&key).await {
+        Ok(v) => v,
+        Err(e) => {
+            crate::otel::record_error("lockout_unknown_read_error", &e);
+            return EventResponse::Continue;
+        }
+    };
+
+    let mut failed_count = existing
+        .as_ref()
+        .and_then(|v| v.get("failed_count"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    let lock_count = existing
+        .as_ref()
+        .and_then(|v| v.get("lock_count"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0) as u32;
+    let locked_until_ts = existing
+        .as_ref()
+        .and_then(|v| v.get("locked_until"))
+        .and_then(serde_json::Value::as_i64);
+    let updated_at_ts = existing
+        .as_ref()
+        .and_then(|v| v.get("updated_at"))
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(now_ts);
+
+    if let Some(lu_ts) = locked_until_ts
+        && let Some(locked_until_fo) = chrono::DateTime::from_timestamp(lu_ts, 0)
+    {
+        let locked_until_fo = locked_until_fo.fixed_offset();
+        if now < locked_until_fo {
+            return EventResponse::Block {
+                status: 423,
+                message: format!(
+                    "Account is locked. Try again after {}.",
+                    locked_until_fo.format("%Y-%m-%d %H:%M:%S UTC")
+                ),
+            };
+        }
+        if config.auto_unlock {
+            failed_count = 0;
+        }
+    }
+
+    let window_start_ts = now_ts - config.attempt_window.as_secs() as i64;
+    let new_failed_count = if updated_at_ts < window_start_ts {
+        1
+    } else {
+        failed_count.saturating_add(1)
+    };
+
+    if new_failed_count >= config.max_failed_attempts {
+        let new_lock_count = lock_count.saturating_add(1);
+        let lockout_duration = calculate_lockout_duration(config, new_lock_count);
+        let locked_until = now + chrono::Duration::seconds(lockout_duration.as_secs() as i64);
+        let val = serde_json::json!({
+            "failed_count": new_failed_count,
+            "lock_count": new_lock_count,
+            "locked_until": locked_until.timestamp(),
+            "updated_at": now_ts,
+        });
+        if let Err(e) = repos.challenges.set_challenge(&key, val, state_ttl).await {
+            crate::otel::record_error("lockout_unknown_store_error", &e);
+            return EventResponse::Continue;
+        }
+        return EventResponse::Block {
+            status: 423,
+            message: format!(
+                "Account has been locked due to too many failed login attempts. Try again after {}.",
+                locked_until.format("%Y-%m-%d %H:%M:%S UTC")
+            ),
+        };
+    }
+
+    let val = serde_json::json!({
+        "failed_count": new_failed_count,
+        "lock_count": lock_count,
+        "locked_until": serde_json::Value::Null,
+        "updated_at": now_ts,
+    });
+    if let Err(e) = repos.challenges.set_challenge(&key, val, state_ttl).await {
+        crate::otel::record_error("lockout_unknown_store_error", &e);
     }
 
     EventResponse::Continue

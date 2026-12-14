@@ -41,6 +41,30 @@ const PENDING_CHALLENGE_TTL_SECS: u64 = 300;
 /// TTL" window.
 const MAX_CHALLENGE_ATTEMPTS: u64 = 5;
 
+/// Failed `/mfa/verify` attempts tolerated per user across ALL challenges
+/// within [`USER_MFA_FAILURE_WINDOW_SECS`] before MFA verification is locked
+/// for [`USER_MFA_LOCKOUT_SECS`] (security audit AUTH-3). Prevents an attacker
+/// who knows the password from repeatedly logging in to obtain fresh
+/// 5-attempt challenges.
+const MAX_USER_MFA_FAILURES: u64 = 10;
+
+/// Rolling window (seconds) for cross-challenge per-user MFA failure counts.
+const USER_MFA_FAILURE_WINDOW_SECS: u64 = 900;
+
+/// Duration (seconds) MFA verification stays locked for a user after reaching
+/// [`MAX_USER_MFA_FAILURES`].
+const USER_MFA_LOCKOUT_SECS: u64 = 900;
+
+/// Challenge-repo key tracking cross-challenge failed MFA attempts for a user.
+fn mfa_user_fails_key(user_id: Uuid) -> String {
+    format!("mfa_user_fails:{user_id}")
+}
+
+/// Challenge-repo key marking a user's MFA verification as temporarily locked.
+fn mfa_user_lock_key(user_id: Uuid) -> String {
+    format!("mfa_user_lock:{user_id}")
+}
+
 /// How long a successfully used TOTP code stays burnt (finding S2a). The TOTP
 /// is built with a ±1 step tolerance over 30s steps, so a code stays checkable
 /// for ~90s; 120s covers that window with slop.
@@ -964,8 +988,86 @@ async fn record_failed_attempt(
     state: &YAuthState,
     key: &str,
     pending: &serde_json::Value,
+    user_id: Uuid,
     attempts: u64,
 ) {
+    // 1. Cross-challenge per-account failure budget (security audit AUTH-3).
+    // Even if an attacker who knows the password spawns new pending challenges
+    // via repeated /login calls, total failures across challenges are bounded.
+    let fails_key = mfa_user_fails_key(user_id);
+    let prev_user_fails = match state.repos.challenges.get_challenge(&fails_key).await {
+        Ok(Some(v)) => v
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        Ok(None) => 0,
+        Err(e) => {
+            crate::otel::record_error("mfa_user_fails_read_failed", &e);
+            0
+        }
+    };
+    let next_user_fails = prev_user_fails.saturating_add(1);
+    if next_user_fails >= MAX_USER_MFA_FAILURES {
+        let lock_key = mfa_user_lock_key(user_id);
+        let lock_val = serde_json::json!({
+            "locked": true,
+            "attempts": next_user_fails,
+        });
+        if let Err(e) = state
+            .repos
+            .challenges
+            .set_challenge(&lock_key, lock_val, USER_MFA_LOCKOUT_SECS)
+            .await
+        {
+            crate::otel::record_error("mfa_user_lock_store_failed", &e);
+        }
+        let _ = state.repos.challenges.delete_challenge(&fails_key).await;
+        let _ = state.repos.challenges.delete_challenge(key).await;
+        tracing::warn!(
+            target: "yauth::mfa",
+            user_id = %user_id,
+            attempts = next_user_fails,
+            lockout_secs = USER_MFA_LOCKOUT_SECS,
+            "mfa_account_locked"
+        );
+        state
+            .write_audit_log(
+                Some(user_id),
+                "mfa_account_locked",
+                Some(serde_json::json!({
+                    "attempts": next_user_fails,
+                    "lockout_secs": USER_MFA_LOCKOUT_SECS,
+                })),
+                None,
+            )
+            .await;
+        return;
+    } else {
+        let fails_val = serde_json::json!({ "count": next_user_fails });
+        let updated = if prev_user_fails > 0 {
+            matches!(
+                state
+                    .repos
+                    .challenges
+                    .update_challenge_if_live(&fails_key, fails_val.clone())
+                    .await,
+                Ok(true)
+            )
+        } else {
+            false
+        };
+        if !updated
+            && let Err(e) = state
+                .repos
+                .challenges
+                .set_challenge(&fails_key, fails_val, USER_MFA_FAILURE_WINDOW_SECS)
+                .await
+        {
+            crate::otel::record_error("mfa_user_fails_store_failed", &e);
+        }
+    }
+
+    // 2. Per-challenge attempt counter (finding S2b).
     let next = attempts.saturating_add(1);
 
     if next >= MAX_CHALLENGE_ATTEMPTS {
@@ -977,12 +1079,7 @@ async fn record_failed_attempt(
         // the challenge was destroyed, so the caller must log in again.
         tracing::warn!(
             target: "yauth::mfa",
-            user_id = user_field(
-                pending
-                    .get("user_id")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|id| id.parse().ok())
-            ),
+            user_id = %user_id,
             attempts = next,
             "mfa_challenge_exhausted"
         );
@@ -1064,6 +1161,28 @@ async fn verify_mfa(
     // usable during a rolling deploy; their audit attribution is explicitly
     // unknown rather than losing the completed-login event altogether.
     let login_method = pending["method"].as_str().unwrap_or("unknown").to_string();
+
+    // Cross-challenge per-account MFA lockout check (security audit AUTH-3).
+    // Refuse before validating any factor so an attacker cannot brute-force
+    // TOTP by spinning up fresh login challenges.
+    let lock_key = mfa_user_lock_key(user_id);
+    if state
+        .repos
+        .challenges
+        .get_challenge(&lock_key)
+        .await
+        .map_err(|e| {
+            crate::otel::record_error("mfa_user_lock_lookup_failed", &e);
+            err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        })?
+        .is_some()
+    {
+        report_mfa_failure(&state, Some(user_id), "account_mfa_locked");
+        return Err(err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed MFA attempts. Please try again later.",
+        ));
+    }
 
     // Load the user's verified TOTP secret
     let totp_record = state
@@ -1267,10 +1386,11 @@ async fn verify_mfa(
         if !failure_reported {
             report_mfa_failure(&state, Some(user_id), "code_invalid");
         }
-        // The single charge against the per-challenge budget. Every other exit
-        // from this handler is either a success, a server fault, or a
-        // proven-correct code being replayed — none of which is a guess.
-        record_failed_attempt(&state, &key, &pending, attempts).await;
+        // The single charge against the per-challenge and per-account budgets.
+        // Every other exit from this handler is either a success, a server
+        // fault, or a proven-correct code being replayed — none of which is a
+        // guess.
+        record_failed_attempt(&state, &key, &pending, user_id, attempts).await;
         return Err(err(StatusCode::UNAUTHORIZED, "Invalid MFA code"));
     }
 
@@ -1279,8 +1399,14 @@ async fn verify_mfa(
     // marker — `mark_used` on its own row is its single-use record — so the
     // path that never reached the TOTP arm writes nothing here.
 
-    // MFA passed — delete the pending session and create a real session
+    // MFA passed — delete the pending session, clear any cross-challenge
+    // failure counter, and create a real session.
     let _ = state.repos.challenges.delete_challenge(&key).await;
+    let _ = state
+        .repos
+        .challenges
+        .delete_challenge(&mfa_user_fails_key(user_id))
+        .await;
 
     let (token, _session_id) = match session::create_session(
         &state,
