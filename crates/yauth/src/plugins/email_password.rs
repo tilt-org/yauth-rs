@@ -305,6 +305,42 @@ async fn register(
                 #[cfg(not(feature = "telemetry"))]
                 vec![],
             );
+            // Security audit AUTH-1 (account pre-hijacking): if the existing
+            // row has never verified ownership of this email, an attacker may
+            // have squatted the address with a password they chose. Replace
+            // the unverified account's stored password (and display name) with
+            // the new registrant's credentials before invalidating all prior
+            // verification tokens and mailing a fresh link, so a squatter's
+            // password can never survive the real owner's signup + verify.
+            if !existing.email_verified {
+                let password_hash = password::hash_password(&pwd).await.map_err(|e| {
+                    crate::otel::record_error("password_hash_error", &e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                })?;
+
+                let new_password = crate::domain::NewPassword {
+                    user_id: existing.id,
+                    password_hash,
+                };
+                state
+                    .repos
+                    .passwords
+                    .upsert(new_password)
+                    .await
+                    .map_err(|e| {
+                        crate::otel::record_error("password_replace_unverified_failed", &e);
+                        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                    })?;
+
+                let changeset = crate::domain::UpdateUser {
+                    display_name: Some(input.display_name.as_ref().map(|n| input::sanitize(n))),
+                    updated_at: Some(chrono::Utc::now().naive_utc()),
+                    ..Default::default()
+                };
+                if let Err(e) = state.repos.users.update(existing.id, changeset).await {
+                    crate::otel::record_error("user_update_unverified_failed", &e);
+                }
+            }
             // The response must stay a generic 200 — identical shape to
             // "check your inbox" — so callers cannot distinguish registered
             // vs unregistered emails (OWASP A07). But silence towards the
@@ -313,8 +349,8 @@ async fn register(
             // the address, best-effort — errors are recorded and the generic
             // 200 still goes out:
             // * unverified account → re-mint and re-send the verification
-            //   link (the common double-signup case), exactly as
-            //   `resend_verification` would;
+            //   link (the common double-signup case), bound to the replaced
+            //   credentials above;
             // * verified account → "you already have an account", carrying a
             //   fresh password-reset link (a forgotten password is the usual
             //   reason for re-registering). Both mints are already reachable

@@ -328,6 +328,51 @@ async fn verify_magic_link(
     };
 
     if !user_model.email_verified {
+        // Security audit AUTH-1 (account pre-hijacking): if a squatter
+        // pre-registered this unverified address with an attacker-chosen
+        // password and the real owner later proves inbox ownership via magic
+        // link, any pre-verification password must not survive into the
+        // verified account. Overwrite it with a freshly hashed unguessable
+        // secret and clear pending email verification tokens first.
+        #[cfg(feature = "email-password")]
+        {
+            let existing_pwd = state
+                .repos
+                .passwords
+                .find_by_user_id(user_model.id)
+                .await
+                .map_err(|e| {
+                    crate::otel::record_error("magic_link_password_check_failed", &e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                })?;
+            if existing_pwd.is_some() {
+                let unguessable = crypto::generate_token();
+                let replacement_hash = crate::auth::password::hash_password(&unguessable)
+                    .await
+                    .map_err(|e| {
+                        crate::otel::record_error("magic_link_password_invalidate_hash_failed", &e);
+                        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                    })?;
+                state
+                    .repos
+                    .passwords
+                    .upsert(crate::domain::NewPassword {
+                        user_id: user_model.id,
+                        password_hash: replacement_hash,
+                    })
+                    .await
+                    .map_err(|e| {
+                        crate::otel::record_error("magic_link_password_invalidate_failed", &e);
+                        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                    })?;
+            }
+            let _ = state
+                .repos
+                .email_verifications
+                .delete_all_for_user(user_model.id)
+                .await;
+        }
+
         let changeset = crate::domain::UpdateUser {
             email_verified: Some(true),
             updated_at: Some(chrono::Utc::now().naive_utc()),
