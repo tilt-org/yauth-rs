@@ -139,18 +139,13 @@ fn enumeration_safe_register_ok() -> Response {
 
 /// Mail the owner of an already-registered address after a duplicate signup
 /// attempt: a fresh verification link for a still-unverified account
-/// (mirroring `resend_verification`), or an "already registered" notice with a
-/// password-reset link for a verified one (mirroring `forgot_password`'s
-/// mint). Best-effort by contract — every failure is recorded and swallowed so
-/// the caller's enumeration-safe 200 is unaffected.
+/// (mirroring `resend_verification`; prior verification tokens are already
+/// invalidated before credentials are rotated in [`register`]), or an "already
+/// registered" notice with a password-reset link for a verified one (mirroring
+/// `forgot_password`'s mint). Best-effort by contract — every failure is
+/// recorded and swallowed so the caller's enumeration-safe 200 is unaffected.
 async fn notify_existing_account(state: &YAuthState, user: &crate::domain::User) {
     if !user.email_verified {
-        let _ = state
-            .repos
-            .email_verifications
-            .delete_all_for_user(user.id)
-            .await;
-
         let token = crypto::generate_token();
         let token_hash = crypto::hash_token(&token);
         let expires_at =
@@ -307,38 +302,65 @@ async fn register(
             );
             // Security audit AUTH-1 (account pre-hijacking): if the existing
             // row has never verified ownership of this email, an attacker may
-            // have squatted the address with a password they chose. Replace
-            // the unverified account's stored password (and display name) with
-            // the new registrant's credentials before invalidating all prior
-            // verification tokens and mailing a fresh link, so a squatter's
-            // password can never survive the real owner's signup + verify.
-            if !existing.email_verified {
+            // have squatted the address with a password they chose. Hash the
+            // new registrant's password, re-fetch the user to close the
+            // TOCTOU window against concurrent verification, delete all prior
+            // verification tokens BEFORE upserting the replacement password
+            // (and display name), and then mail a fresh link — so a squatter's
+            // password can never survive the real owner's signup + verify, and
+            // a concurrently verified user's credentials are never overwritten.
+            let mut target = existing;
+            if !target.email_verified {
                 let password_hash = password::hash_password(&pwd).await.map_err(|e| {
                     crate::otel::record_error("password_hash_error", &e);
                     api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
                 })?;
 
-                let new_password = crate::domain::NewPassword {
-                    user_id: existing.id,
-                    password_hash,
+                let Some(current) = state.repos.users.find_by_id(target.id).await.map_err(|e| {
+                    crate::otel::record_error("db_error", &e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                })?
+                else {
+                    return Ok(enumeration_safe_register_ok());
                 };
-                state
-                    .repos
-                    .passwords
-                    .upsert(new_password)
-                    .await
-                    .map_err(|e| {
-                        crate::otel::record_error("password_replace_unverified_failed", &e);
-                        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-                    })?;
+                target = current;
 
-                let changeset = crate::domain::UpdateUser {
-                    display_name: Some(input.display_name.as_ref().map(|n| input::sanitize(n))),
-                    updated_at: Some(chrono::Utc::now().naive_utc()),
-                    ..Default::default()
-                };
-                if let Err(e) = state.repos.users.update(existing.id, changeset).await {
-                    crate::otel::record_error("user_update_unverified_failed", &e);
+                if !target.email_verified {
+                    state
+                        .repos
+                        .email_verifications
+                        .delete_all_for_user(target.id)
+                        .await
+                        .map_err(|e| {
+                            crate::otel::record_error(
+                                "email_verifications_delete_unverified_failed",
+                                &e,
+                            );
+                            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                        })?;
+
+                    let new_password = crate::domain::NewPassword {
+                        user_id: target.id,
+                        password_hash,
+                    };
+                    state
+                        .repos
+                        .passwords
+                        .upsert(new_password)
+                        .await
+                        .map_err(|e| {
+                            crate::otel::record_error("password_replace_unverified_failed", &e);
+                            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                        })?;
+
+                    let changeset = crate::domain::UpdateUser {
+                        display_name: Some(input.display_name.as_ref().map(|n| input::sanitize(n))),
+                        updated_at: Some(chrono::Utc::now().naive_utc()),
+                        ..Default::default()
+                    };
+                    if let Err(e) = state.repos.users.update(target.id, changeset).await {
+                        crate::otel::record_error("user_update_unverified_failed", &e);
+                    }
                 }
             }
             // The response must stay a generic 200 — identical shape to
@@ -356,7 +378,7 @@ async fn register(
             //   reason for re-registering). Both mints are already reachable
             //   unauthenticated via /resend-verification and /forgot-password,
             //   so this adds no new capability.
-            notify_existing_account(&state, &existing).await;
+            notify_existing_account(&state, &target).await;
             return Ok(enumeration_safe_register_ok());
         }
     }

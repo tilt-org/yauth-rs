@@ -194,7 +194,7 @@ fn oauth_state_set_cookie(state: &YAuthState, state_token: &str) -> String {
     if state.config.secure_cookies {
         parts.push("Secure".to_string());
     }
-    if let Some(domain) = state.config.cookie_domain.domain() {
+    if let Some(domain) = session::sanitized_cookie_domain(state) {
         parts.push(format!("Domain={domain}"));
     }
     parts.join("; ")
@@ -212,17 +212,36 @@ fn clear_oauth_state_cookie(state: &YAuthState) -> String {
     if state.config.secure_cookies {
         parts.push("Secure".to_string());
     }
-    if let Some(domain) = state.config.cookie_domain.domain() {
+    if let Some(domain) = session::sanitized_cookie_domain(state) {
         parts.push(format!("Domain={domain}"));
     }
     parts.join("; ")
 }
 
-/// Normalize a URL to `(scheme, host, effective_port)` for exact origin
+/// Verify the callback browser holds the `HttpOnly` state cookie minted on
+/// `/authorize` or `/link` before consuming server-side state
+/// (security audit ADMIN-16: Login CSRF defense).
+fn verify_oauth_state_cookie(jar: &CookieJar, state_param: &str) -> Result<(), ApiError> {
+    let state_cookie = jar
+        .get(OAUTH_STATE_COOKIE)
+        .map(|c| c.value())
+        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Missing OAuth state cookie"))?;
+    if state_cookie.is_empty()
+        || !crypto::constant_time_eq(state_cookie.as_bytes(), state_param.as_bytes())
+    {
+        crate::otel::add_event("oauth_state_cookie_mismatch", vec![]);
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "OAuth state cookie mismatch",
+        ));
+    }
+    Ok(())
+}
+
+/// Normalize a parsed URL to `(scheme, host, effective_port)` for exact origin
 /// comparison. Rejects non-HTTP(S) schemes, userinfo (`user:pass@host`),
 /// and hostless URLs.
-fn normalize_origin(raw: &str) -> Option<(String, String, u16)> {
-    let parsed = oauth2::url::Url::parse(raw).ok()?;
+fn normalize_parsed_origin(parsed: &oauth2::url::Url) -> Option<(String, String, u16)> {
     let scheme = parsed.scheme().to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return None;
@@ -235,18 +254,30 @@ fn normalize_origin(raw: &str) -> Option<(String, String, u16)> {
     Some((scheme, host, port))
 }
 
-/// Verify that `candidate` is an HTTP(S) URL whose normalized origin
-/// `(scheme, host, port)` exactly matches one of `trusted_origins`
-/// (security audit ADMIN-8: defeats prefix-match open redirects such as
-/// `https://app.example.com.evil.com` or `https://app.example.com@evil.com`).
-pub(crate) fn is_trusted_redirect_url(candidate: &str, trusted_origins: &[String]) -> bool {
-    let Some(target) = normalize_origin(candidate) else {
-        return false;
-    };
-    trusted_origins
+fn normalize_origin(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = oauth2::url::Url::parse(raw).ok()?;
+    normalize_parsed_origin(&parsed)
+}
+
+/// Validate that `candidate` contains no ASCII control characters and is an
+/// HTTP(S) URL whose normalized origin `(scheme, host, port)` exactly matches
+/// one of `trusted_origins`, returning the canonicalized `Url`
+/// (security audit ADMIN-8: defeats prefix-match open redirects, `\@host`
+/// parser differentials, and CRLF header issues).
+pub(crate) fn validate_trusted_redirect_url(
+    candidate: &str,
+    trusted_origins: &[String],
+) -> Option<oauth2::url::Url> {
+    if candidate.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let parsed = oauth2::url::Url::parse(candidate).ok()?;
+    let target = normalize_parsed_origin(&parsed)?;
+    let trusted = trusted_origins
         .iter()
         .filter_map(|origin| normalize_origin(origin))
-        .any(|allowed| allowed == target)
+        .any(|allowed| allowed == target);
+    trusted.then_some(parsed)
 }
 
 /// Store a state parameter in the database with a 10-minute expiry, purging
@@ -858,6 +889,9 @@ async fn handle_callback(
             api_err(StatusCode::BAD_REQUEST, "Email not provided by OAuth provider. Please ensure your account has a verified email.")
         })?;
         let email = email.trim().to_lowercase();
+        let provider_email_verified = userinfo.email_verified == Some(true)
+            || (userinfo.email_verified.is_none()
+                && state.oauth_trusted_email_providers.contains(provider));
 
         let existing_user = state.repos.users.find_by_email(&email).await.map_err(|e| {
             crate::otel::record_error("db_error", &e);
@@ -895,7 +929,7 @@ async fn handle_callback(
                     "An account with this email is already linked to a different identity for this provider",
                 ));
             }
-            if userinfo.email_verified != Some(true) || !existing.email_verified {
+            if !(provider_email_verified && existing.email_verified) {
                 return Err(api_err(
                     StatusCode::FORBIDDEN,
                     "A verified email address is required to link an existing account",
@@ -927,7 +961,7 @@ async fn handle_callback(
                 id: user_id,
                 email: email.clone(),
                 display_name: userinfo.name.clone(),
-                email_verified: true,
+                email_verified: provider_email_verified,
                 role: "user".to_string(),
                 banned: false,
                 banned_reason: None,
@@ -942,7 +976,12 @@ async fn handle_callback(
                 crate::otel::record_error("user_create_failed", &e);
                 api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
             })?;
-            (user_id, userinfo.name.clone(), true, "user".to_string())
+            (
+                user_id,
+                userinfo.name.clone(),
+                provider_email_verified,
+                "user".to_string(),
+            )
         };
 
         let now = chrono::Utc::now().naive_utc();
@@ -1053,19 +1092,22 @@ async fn authorize(
 
     let provider_config = find_provider_config(&state, &provider)?;
 
-    // Validate redirect_url against normalized trusted origins to prevent open redirects (ADMIN-8)
-    if let Some(ref url) = query.redirect_url
-        && !is_trusted_redirect_url(url, &state.config.trusted_origins)
-    {
-        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid redirect URL"));
-    }
+    // Validate and canonicalize redirect_url against normalized trusted origins
+    // to prevent open redirects and parser differentials (ADMIN-8).
+    let validated_redirect = match query.redirect_url.as_deref() {
+        Some(raw) => Some(
+            validate_trusted_redirect_url(raw, &state.config.trusted_origins)
+                .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Invalid redirect URL"))?,
+        ),
+        None => None,
+    };
 
     let state_token = crypto::generate_token();
     store_state(
         &state,
         &state_token,
         &provider,
-        query.redirect_url.as_deref(),
+        validated_redirect.as_ref().map(oauth2::url::Url::as_str),
     )
     .await?;
 
@@ -1157,17 +1199,7 @@ async fn callback_get(
 
     // Security audit ADMIN-16 (Login CSRF): verify the callback browser holds
     // the HttpOnly state cookie minted on /authorize before consuming state.
-    let state_cookie = jar
-        .get(OAUTH_STATE_COOKIE)
-        .map(|c| c.value())
-        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Missing OAuth state cookie"))?;
-    if !crypto::constant_time_eq(state_cookie.as_bytes(), state_param.as_bytes()) {
-        crate::otel::add_event("oauth_state_cookie_mismatch", vec![]);
-        return Err(api_err(
-            StatusCode::BAD_REQUEST,
-            "OAuth state cookie mismatch",
-        ));
-    }
+    verify_oauth_state_cookie(&jar, state_param)?;
 
     let clear_state = clear_oauth_state_cookie(&state);
     let result = handle_callback(&state, &provider, code, state_param).await?;
@@ -1187,13 +1219,14 @@ async fn callback_get(
 
     if let Some(ref url) = result.redirect_url
         && !url.starts_with("link:")
-        && is_trusted_redirect_url(url, &state.config.trusted_origins)
+        && let Some(mut parsed) = validate_trusted_redirect_url(url, &state.config.trusted_origins)
     {
-        let separator = if url.contains('?') { '&' } else { '?' };
-        let redirect_with_session = format!("{}{}authenticated=true", url, separator);
+        parsed
+            .query_pairs_mut()
+            .append_pair("authenticated", "true");
         return Ok((
             AppendHeaders([(SET_COOKIE, session_cookie), (SET_COOKIE, clear_state)]),
-            Redirect::temporary(&redirect_with_session),
+            Redirect::temporary(parsed.as_str()),
         )
             .into_response());
     }
@@ -1207,22 +1240,32 @@ async fn callback_get(
 
 async fn callback_post(
     State(state): State<YAuthState>,
+    jar: CookieJar,
     Path(provider): Path<String>,
     Json(body): Json<CallbackBody>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Security audit ADMIN-16 (Login CSRF): enforce the same browser-bound
+    // HttpOnly state cookie check on POST callbacks as on GET callbacks.
+    verify_oauth_state_cookie(&jar, &body.state)?;
+    let clear_state = clear_oauth_state_cookie(&state);
     let result = handle_callback(&state, &provider, &body.code, &body.state).await?;
     match result.authentication {
         CallbackAuthentication::Session(token) => Ok((
-            [(
-                SET_COOKIE,
-                session_set_cookie(&state, &token, state.config.session_ttl),
-            )],
+            AppendHeaders([
+                (
+                    SET_COOKIE,
+                    session_set_cookie(&state, &token, state.config.session_ttl),
+                ),
+                (SET_COOKIE, clear_state),
+            ]),
             Json(OAuthAuthResponse { user: result.user }),
         )
             .into_response()),
-        CallbackAuthentication::MfaRequired(pending_session_id) => {
-            Ok(mfa_required_response(pending_session_id, result.user))
-        }
+        CallbackAuthentication::MfaRequired(pending_session_id) => Ok((
+            AppendHeaders([(SET_COOKIE, clear_state)]),
+            mfa_required_response(pending_session_id, result.user),
+        )
+            .into_response()),
     }
 }
 
@@ -1454,5 +1497,48 @@ mod tests {
         assert_eq!(body["mfa_required"], true);
         assert_eq!(body["pending_session_id"], pending_session_id.to_string());
         assert_eq!(body["user"]["id"], user_id.to_string());
+    }
+
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn oauth_state_cookies_sanitize_cookie_domain() {
+        let build_state = |domain: crate::config::CookieDomainPolicy| async move {
+            let backend = crate::backends::memory::InMemoryBackend::new();
+            let builder = crate::YAuthBuilder::new(
+                backend,
+                crate::config::YAuthConfig {
+                    cookie_domain: domain,
+                    ..Default::default()
+                },
+            );
+            #[cfg(feature = "bearer")]
+            let builder = builder.with_bearer(crate::config::BearerConfig {
+                jwt_secret: "test-secret-oauth-cookie-domain".into(),
+                access_token_ttl: std::time::Duration::from_secs(900),
+                refresh_token_ttl: std::time::Duration::from_secs(86400),
+                audience: None,
+                #[cfg(feature = "asymmetric-jwt")]
+                signing_algorithm: Default::default(),
+                #[cfg(feature = "asymmetric-jwt")]
+                signing_key_pem: None,
+                #[cfg(feature = "asymmetric-jwt")]
+                kid: None,
+            });
+            builder.build().await.expect("build yauth").into_state()
+        };
+
+        let bad_state = build_state(crate::config::CookieDomainPolicy::Explicit(
+            "evil.com; Path=/admin".to_string(),
+        ))
+        .await;
+        assert!(!oauth_state_set_cookie(&bad_state, "tok").contains("Domain="));
+        assert!(!clear_oauth_state_cookie(&bad_state).contains("Domain="));
+
+        let good_state = build_state(crate::config::CookieDomainPolicy::Explicit(
+            "example.com".to_string(),
+        ))
+        .await;
+        assert!(oauth_state_set_cookie(&good_state, "tok").contains("Domain=example.com"));
+        assert!(clear_oauth_state_cookie(&good_state).contains("Domain=example.com"));
     }
 }

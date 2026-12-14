@@ -123,6 +123,21 @@ async fn build_app(
     oauth_providers: Vec<OAuthProviderConfig>,
     allow_oauth_email_linking: bool,
 ) -> (Router, YAuthState) {
+    build_app_with_trusted_email_providers(
+        require_email_verification,
+        oauth_providers,
+        allow_oauth_email_linking,
+        &[],
+    )
+    .await
+}
+
+async fn build_app_with_trusted_email_providers(
+    require_email_verification: bool,
+    oauth_providers: Vec<OAuthProviderConfig>,
+    allow_oauth_email_linking: bool,
+    trusted_email_providers: &[&str],
+) -> (Router, YAuthState) {
     let backend = InMemoryBackend::new();
     let mut builder = YAuthBuilder::new(
         backend,
@@ -171,6 +186,10 @@ async fn build_app(
                 providers: oauth_providers,
             })
             .with_oauth_email_linking(allow_oauth_email_linking);
+        if !trusted_email_providers.is_empty() {
+            builder =
+                builder.with_oauth_trusted_email_providers(trusted_email_providers.iter().copied());
+        }
     }
 
     #[cfg(feature = "bearer")]
@@ -321,6 +340,49 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "owner password must log in");
+
+    // 4. Once verified, a subsequent duplicate registration must NOT overwrite
+    // the verified user's password or display_name.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/register",
+        &[],
+        Some(
+            json!({ "email": email, "password": "Hijack-Attempt-3#", "display_name": "EvilName" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let still_owner = state
+        .repos
+        .users
+        .find_by_id(user.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_owner.display_name.as_deref(), Some("RealOwner"));
+
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/login",
+        &[],
+        Some(json!({ "email": email, "password": "Hijack-Attempt-3#" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/login",
+        &[],
+        Some(json!({ "email": email, "password": owner_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -985,6 +1047,580 @@ async fn admin16_and_admin3_oauth_pkce_state_cookie_and_email_linking_guards() {
         status,
         StatusCode::FORBIDDEN,
         "with_oauth_email_linking(false) must block email linking: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin16_oauth_callback_post_requires_and_clears_state_cookie() {
+    let idp = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-post-1",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        })))
+        .mount(&idp)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "idp-post-sub-1",
+            "email": "post-user@example.com",
+            "email_verified": true,
+            "name": "PostUser"
+        })))
+        .mount(&idp)
+        .await;
+
+    let provider = OAuthProviderConfig {
+        name: "mock".to_string(),
+        client_id: "cid".to_string(),
+        client_secret: "csec".to_string(),
+        auth_url: format!("{}/authorize", idp.uri()),
+        token_url: format!("{}/token", idp.uri()),
+        userinfo_url: format!("{}/userinfo", idp.uri()),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+        emails_url: None,
+    };
+    let (app, _state) = build_app(false, vec![provider], true).await;
+
+    // 1. /authorize mints state + yauth_oauth_state cookie.
+    let (status, auth_headers, _) = send_raw(
+        &app,
+        "GET",
+        "/auth/oauth/mock/authorize",
+        &[("x-viewer-ip", "203.0.113.50")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    let loc = Url::parse(auth_headers["location"].to_str().unwrap()).unwrap();
+    let state_param = loc
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let state_cookie = format!("yauth_oauth_state={state_param}");
+
+    // 2. POST callback WITHOUT state cookie is rejected (400) without consuming state.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/oauth/mock/callback",
+        &[],
+        Some(json!({ "code": "code-post-1", "state": state_param })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "POST callback missing yauth_oauth_state cookie must be rejected"
+    );
+
+    // 3. POST callback with MISMATCHED state cookie is also rejected (400).
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/oauth/mock/callback",
+        &[("cookie", "yauth_oauth_state=wrong-cookie")],
+        Some(json!({ "code": "code-post-1", "state": state_param })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 4. POST callback WITH matching state cookie succeeds and clears yauth_oauth_state.
+    let (status, cb_headers, cb_body) = send_raw(
+        &app,
+        "POST",
+        "/auth/oauth/mock/callback",
+        &[("cookie", &state_cookie)],
+        Some(json!({ "code": "code-post-1", "state": state_param })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "POST callback failed: {cb_body}");
+    assert_eq!(cb_body["user"]["email"], "post-user@example.com");
+
+    let cb_cookies = raw_set_cookies(&cb_headers);
+    assert!(cb_cookies.iter().any(|c| c.starts_with("session=")));
+    assert!(
+        cb_cookies
+            .iter()
+            .any(|c| c.starts_with("yauth_oauth_state=;") && c.contains("Max-Age=0")),
+        "POST callback must clear yauth_oauth_state cookie: {cb_cookies:?}"
+    );
+
+    // 5. Enrol TOTP on the user and verify POST callback MfaRequired path also clears
+    // yauth_oauth_state without setting a session cookie.
+    let session = cookie_pairs(&cb_headers)
+        .into_iter()
+        .find(|p| p.starts_with("session="))
+        .expect("session cookie");
+    let (status, _, setup_body) = send_raw(
+        &app,
+        "POST",
+        "/auth/mfa/totp/setup",
+        &[("cookie", &session)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let secret = setup_body["secret"].as_str().unwrap().to_string();
+    let totp = TOTP::new(
+        Algorithm::SHA1,
+        6,
+        1,
+        30,
+        Secret::Encoded(secret).to_bytes().unwrap(),
+        Some("AuditTest".to_string()),
+        "post-user@example.com".to_string(),
+    )
+    .unwrap();
+    let code = totp.generate_current().unwrap();
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/mfa/totp/confirm",
+        &[("cookie", &session)],
+        Some(json!({ "code": code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, auth_headers2, _) = send_raw(
+        &app,
+        "GET",
+        "/auth/oauth/mock/authorize",
+        &[("x-viewer-ip", "203.0.113.51")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    let loc2 = Url::parse(auth_headers2["location"].to_str().unwrap()).unwrap();
+    let state2 = loc2
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let (status, mfa_headers, mfa_body) = send_raw(
+        &app,
+        "POST",
+        "/auth/oauth/mock/callback",
+        &[("cookie", &format!("yauth_oauth_state={state2}"))],
+        Some(json!({ "code": "code-post-2", "state": state2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mfa_body["mfa_required"], true);
+    let mfa_cookies = raw_set_cookies(&mfa_headers);
+    assert!(
+        !mfa_cookies.iter().any(|c| c.starts_with("session=")),
+        "MFA-required POST callback must not mint a session cookie"
+    );
+    assert!(
+        mfa_cookies
+            .iter()
+            .any(|c| c.starts_with("yauth_oauth_state=;") && c.contains("Max-Age=0")),
+        "MFA-required POST callback must still clear yauth_oauth_state: {mfa_cookies:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin3_oauth_new_user_preserves_unverified_and_trusted_email_providers_opt_in() {
+    let idp = MockServer::start().await;
+
+    let make_provider = |name: &str, userinfo_path: &str| OAuthProviderConfig {
+        name: name.to_string(),
+        client_id: "cid".to_string(),
+        client_secret: "csec".to_string(),
+        auth_url: format!("{}/authorize", idp.uri()),
+        token_url: format!("{}/token", idp.uri()),
+        userinfo_url: format!("{}{userinfo_path}", idp.uri()),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+        emails_url: None,
+    };
+
+    let providers = vec![
+        make_provider("untrusted", "/userinfo/untrusted"),
+        make_provider("verified_idp", "/userinfo/verified"),
+        make_provider("entra", "/userinfo/entra"),
+        make_provider("unlisted", "/userinfo/unlisted"),
+    ];
+
+    let (app, state) =
+        build_app_with_trusted_email_providers(false, providers, true, &["entra"]).await;
+
+    async fn run_oauth_login(
+        app: &Router,
+        provider: &str,
+        ip: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let (st, auth_headers, _) = send_raw(
+            app,
+            "GET",
+            &format!("/auth/oauth/{provider}/authorize"),
+            &[("x-viewer-ip", ip)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+        let loc = Url::parse(auth_headers["location"].to_str().unwrap()).unwrap();
+        let state_tok = loc
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        send_raw(
+            app,
+            "GET",
+            &format!("/auth/oauth/{provider}/callback?code=c&state={state_tok}"),
+            &[("cookie", &format!("yauth_oauth_state={state_tok}"))],
+            None,
+        )
+        .await
+    }
+
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-1",
+            "token_type": "Bearer"
+        })))
+        .mount(&idp)
+        .await;
+
+    // 1. New user created via provider reporting email_verified: false MUST keep
+    // email_verified == false and block subsequent cross-provider auto-linking.
+    Mock::given(method("GET"))
+        .and(path("/userinfo/untrusted"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "untrusted-sub-1",
+            "email": "unverified-new@example.com",
+            "email_verified": false,
+            "name": "Unverified"
+        })))
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo/verified"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "verified-sub-2",
+            "email": "unverified-new@example.com",
+            "email_verified": true,
+            "name": "Verified"
+        })))
+        .mount(&idp)
+        .await;
+
+    let (status, _, body) = run_oauth_login(&app, "untrusted", "203.0.113.60").await;
+    assert_eq!(status, StatusCode::OK, "unverified signup failed: {body}");
+    assert_eq!(
+        body["user"]["email_verified"], false,
+        "new OAuth user with email_verified: false must NOT be marked verified"
+    );
+    let stored_user = state
+        .repos
+        .users
+        .find_by_email("unverified-new@example.com")
+        .await
+        .unwrap()
+        .expect("stored user");
+    assert!(!stored_user.email_verified);
+
+    // Cross-provider auto-link onto that unverified user MUST be blocked (403).
+    let (status, _, body) = run_oauth_login(&app, "verified_idp", "203.0.113.61").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cross-provider linking onto an unverified OAuth user must fail: {body}"
+    );
+
+    // 2. Trusted provider ("entra") with omitted email_verified (None) succeeds
+    // for both new-user creation (email_verified: true) and linking onto an
+    // existing verified user.
+    let now = chrono::Utc::now().naive_utc();
+    state
+        .repos
+        .users
+        .create(NewUser {
+            id: Uuid::now_v7(),
+            email: "entra-existing@example.com".to_string(),
+            display_name: Some("EntraExisting".to_string()),
+            email_verified: true,
+            role: "user".to_string(),
+            banned: false,
+            banned_reason: None,
+            banned_until: None,
+            suspended_at: None,
+            suspended_reason: None,
+            activates_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    idp.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-entra",
+            "token_type": "Bearer"
+        })))
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo/entra"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "entra-sub-1",
+            "email": "entra-existing@example.com",
+            "name": "Entra User"
+        })))
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo/unlisted"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "unlisted-sub-1",
+            "email": "entra-existing@example.com",
+            "name": "Unlisted User"
+        })))
+        .mount(&idp)
+        .await;
+
+    // Unlisted provider with omitted email_verified MUST fail closed (403).
+    let (status, _, body) = run_oauth_login(&app, "unlisted", "203.0.113.62").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "unlisted provider omitting email_verified must fail closed: {body}"
+    );
+
+    // Trusted provider ("entra") with omitted email_verified links cleanly (200).
+    let (status, _, body) = run_oauth_login(&app, "entra", "203.0.113.63").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "trusted email provider omitting email_verified must link: {body}"
+    );
+    assert_eq!(body["user"]["email_verified"], true);
+
+    // 3. Even for a trusted provider ("entra"), explicit email_verified: false
+    // is NEVER treated as verified!
+    state
+        .repos
+        .users
+        .create(NewUser {
+            id: Uuid::now_v7(),
+            email: "entra-false@example.com".to_string(),
+            display_name: Some("EntraFalse".to_string()),
+            email_verified: true,
+            role: "user".to_string(),
+            banned: false,
+            banned_reason: None,
+            banned_until: None,
+            suspended_at: None,
+            suspended_reason: None,
+            activates_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    idp.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-entra-false",
+            "token_type": "Bearer"
+        })))
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo/entra"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "entra-sub-false",
+            "email": "entra-false@example.com",
+            "email_verified": false,
+            "name": "Entra Explicit False"
+        })))
+        .mount(&idp)
+        .await;
+
+    let (status, _, body) = run_oauth_login(&app, "entra", "203.0.113.64").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "explicit email_verified: false must be rejected even for trusted providers: {body}"
+    );
+
+    // 4. Brand-new user via trusted provider ("entra") with omitted
+    // email_verified (None) is created with email_verified: true.
+    idp.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-entra-new",
+            "token_type": "Bearer"
+        })))
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo/entra"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "entra-sub-new",
+            "email": "entra-new@example.com",
+            "name": "Entra New"
+        })))
+        .mount(&idp)
+        .await;
+
+    let (status, _, body) = run_oauth_login(&app, "entra", "203.0.113.65").await;
+    assert_eq!(status, StatusCode::OK, "entra new-user signup: {body}");
+    assert_eq!(body["user"]["email_verified"], true);
+    let stored_entra = state
+        .repos
+        .users
+        .find_by_email("entra-new@example.com")
+        .await
+        .unwrap()
+        .expect("entra new user stored");
+    assert!(stored_entra.email_verified);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin8_oauth_redirect_canonicalizes_backslash_rejects_crlf_and_preserves_fragment() {
+    let idp = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-redir",
+            "token_type": "Bearer"
+        })))
+        .mount(&idp)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "idp-redir-1",
+            "email": "redir@example.com",
+            "email_verified": true,
+            "name": "Redir"
+        })))
+        .mount(&idp)
+        .await;
+
+    let provider = OAuthProviderConfig {
+        name: "mock".to_string(),
+        client_id: "cid".to_string(),
+        client_secret: "csec".to_string(),
+        auth_url: format!("{}/authorize", idp.uri()),
+        token_url: format!("{}/token", idp.uri()),
+        userinfo_url: format!("{}/userinfo", idp.uri()),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+        emails_url: None,
+    };
+    let (app, _state) = build_app(false, vec![provider], true).await;
+
+    // 1. Embedded ASCII control characters (\r\n, \t, \0) MUST be rejected with 400.
+    for bad in [
+        "https://app.example.com/ok\r\nSet-Cookie: evil=1",
+        "https://app.example.com/ok\nfoo",
+        "https://app.example.com/ok\tbar",
+        "https://app.example.com/ok\0baz",
+    ] {
+        let uri = format!(
+            "/auth/oauth/mock/authorize?redirect_url={}",
+            urlencoding_simple(bad)
+        );
+        let (status, _, _) =
+            send_raw(&app, "GET", &uri, &[("x-viewer-ip", "203.0.113.70")], None).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "control-char redirect_url {bad:?} must be rejected"
+        );
+    }
+
+    // 2. Backslash differential (`https://app.example.com\@evil.com`) is
+    // canonicalized by url::Url so the stored and emitted Location uses `/`
+    // on the trusted host (`https://app.example.com/@evil.com?authenticated=true`).
+    let backslash_uri = format!(
+        "/auth/oauth/mock/authorize?redirect_url={}",
+        urlencoding_simple(r"https://app.example.com\@evil.com")
+    );
+    let (status, auth_headers, _) = send_raw(
+        &app,
+        "GET",
+        &backslash_uri,
+        &[("x-viewer-ip", "203.0.113.71")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    let state1 = Url::parse(auth_headers["location"].to_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let (status, cb_headers, _) = send_raw(
+        &app,
+        "GET",
+        &format!("/auth/oauth/mock/callback?code=c1&state={state1}"),
+        &[("cookie", &format!("yauth_oauth_state={state1}"))],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        cb_headers["location"].to_str().unwrap(),
+        "https://app.example.com/@evil.com?authenticated=true"
+    );
+
+    // 3. Fragment URLs preserve `#fragment` after appending `authenticated=true`
+    // to the query string.
+    let frag_uri = format!(
+        "/auth/oauth/mock/authorize?redirect_url={}",
+        urlencoding_simple("https://app.example.com/dashboard?tab=1#section")
+    );
+    let (status, auth_headers2, _) = send_raw(
+        &app,
+        "GET",
+        &frag_uri,
+        &[("x-viewer-ip", "203.0.113.72")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    let state2 = Url::parse(auth_headers2["location"].to_str().unwrap())
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let (status, cb_headers2, _) = send_raw(
+        &app,
+        "GET",
+        &format!("/auth/oauth/mock/callback?code=c2&state={state2}"),
+        &[("cookie", &format!("yauth_oauth_state={state2}"))],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        cb_headers2["location"].to_str().unwrap(),
+        "https://app.example.com/dashboard?tab=1&authenticated=true#section"
     );
 }
 

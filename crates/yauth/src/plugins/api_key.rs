@@ -268,17 +268,34 @@ pub async fn validate_api_key(
     key: &str,
     state: &YAuthState,
 ) -> Result<(AuthUser, Principal), String> {
+    validate_api_key_checked(key, state)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Validate an API key while distinguishing credential rejection from
+/// repository/database faults (`#952 L5-4`).
+pub async fn validate_api_key_checked(
+    key: &str,
+    state: &YAuthState,
+) -> Result<(AuthUser, Principal), crate::middleware::CredentialValidationError> {
+    use crate::middleware::CredentialValidationError;
+
     // Parse the key format: yauth_<prefix>_<secret>
     let parts: Vec<&str> = key.splitn(3, '_').collect();
     if parts.len() != 3 || parts[0] != "yauth" {
-        return Err("Invalid API key format".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Invalid API key format".to_string(),
+        ));
     }
 
     let prefix = parts[1];
     let _secret = parts[2];
 
     if prefix.len() != 8 {
-        return Err("Invalid API key format".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Invalid API key format".to_string(),
+        ));
     }
 
     // Look up by prefix
@@ -287,8 +304,8 @@ pub async fn validate_api_key(
         .api_keys
         .find_by_prefix(prefix)
         .await
-        .map_err(|e| format!("Database error: {}", e))?
-        .ok_or_else(|| "Invalid API key".to_string())?;
+        .map_err(CredentialValidationError::Db)?
+        .ok_or_else(|| CredentialValidationError::Invalid("Invalid API key".to_string()))?;
 
     // Check expiration (repo should already filter expired keys, but double-check)
     if let Some(expires_at) = api_key.expires_at {
@@ -304,7 +321,9 @@ pub async fn validate_api_key(
                 #[cfg(not(feature = "telemetry"))]
                 vec![],
             );
-            return Err("API key has expired".to_string());
+            return Err(CredentialValidationError::Invalid(
+                "API key has expired".to_string(),
+            ));
         }
     }
 
@@ -321,7 +340,9 @@ pub async fn validate_api_key(
             #[cfg(not(feature = "telemetry"))]
             vec![],
         );
-        return Err("Invalid API key".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Invalid API key".to_string(),
+        ));
     }
 
     // Update last_used_at (best-effort, don't fail auth if this errors)
@@ -339,8 +360,8 @@ pub async fn validate_api_key(
         .users
         .find_by_id(acting_user_id)
         .await
-        .map_err(|e| format!("Database error: {}", e))?
-        .ok_or_else(|| "User not found".to_string())?;
+        .map_err(CredentialValidationError::Db)?
+        .ok_or_else(|| CredentialValidationError::Invalid("User not found".to_string()))?;
 
     // The API-key resolver is the SOLE lifecycle gate for api-key requests:
     // the auth middleware short-circuits its session/cookie gate once an
@@ -360,7 +381,9 @@ pub async fn validate_api_key(
             #[cfg(not(feature = "telemetry"))]
             vec![],
         );
-        return Err("Account is not active".to_string());
+        return Err(CredentialValidationError::Invalid(
+            "Account is not active".to_string(),
+        ));
     }
 
     // Wire API key scopes into AuthUser

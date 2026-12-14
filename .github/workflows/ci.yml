@@ -110,6 +110,11 @@ jobs:
           SQLX_OFFLINE: "true"
         run: cargo test --workspace --features full,all-backends --lib
 
+      - name: Run security & audit regression tests
+        env:
+          SQLX_OFFLINE: "true"
+        run: cargo test -p yauth --features full,all-backends --test audit_1043_remediations --test mfa_hardening --test password_reset_event
+
       - name: Run conformance tests (7 backends)
         env:
           SQLX_OFFLINE: "true"

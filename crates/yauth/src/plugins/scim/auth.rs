@@ -82,19 +82,28 @@ pub async fn authenticate(
 
     // Reuse the existing org-scoped api-key validator. Returns a Principal
     // that is either User or ServiceAccount; SCIM requires ServiceAccount.
-    let (_auth_user, principal) = crate::plugins::api_key::validate_api_key(token, state)
+    let (_auth_user, principal) = crate::plugins::api_key::validate_api_key_checked(token, state)
         .await
-        .map_err(|_e| {
-            // The error string from validate_api_key carries no
-            // secret material, but we intentionally do not
-            // re-surface it — IdPs don't act on the difference
-            // between "wrong key", "expired key", and "revoked key";
-            // they retry on 401. Logging happens via add_event in
-            // validate_api_key itself.
-            ScimResponseError::new(
-                StatusCode::UNAUTHORIZED,
-                ScimError::new(401, Some("invalidCredentials"), "invalid bearer token"),
-            )
+        .map_err(|e| match e {
+            crate::middleware::CredentialValidationError::Db(db_err) => {
+                crate::otel::record_error("scim_api_key_validation_db_error", &db_err);
+                ScimResponseError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    ScimError::new(503, None, "Authentication service temporarily unavailable"),
+                )
+            }
+            crate::middleware::CredentialValidationError::Invalid(_) => {
+                // The error string from validate_api_key carries no
+                // secret material, but we intentionally do not
+                // re-surface it — IdPs don't act on the difference
+                // between "wrong key", "expired key", and "revoked key";
+                // they retry on 401. Logging happens via add_event in
+                // validate_api_key itself.
+                ScimResponseError::new(
+                    StatusCode::UNAUTHORIZED,
+                    ScimError::new(401, Some("invalidCredentials"), "invalid bearer token"),
+                )
+            }
         })?;
 
     let (org_id, key_id, created_by) = match principal {

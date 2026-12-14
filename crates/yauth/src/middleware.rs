@@ -190,6 +190,37 @@ fn record_machine_caller_on_span(caller: &MachineCaller) {
     }
 }
 
+/// Typed error for credential validation helpers so [`auth_middleware`]
+/// distinguishes invalid credentials (`401`) from backend/DB failures (`503`,
+/// `#952 L5-4`).
+#[derive(Debug)]
+pub enum CredentialValidationError {
+    /// Credential is missing, malformed, expired, revoked, or belongs to an
+    /// inactive/missing principal.
+    Invalid(String),
+    /// A repository/database call failed while verifying the credential.
+    Db(crate::repo::RepoError),
+}
+
+impl std::fmt::Display for CredentialValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::Db(err) => write!(f, "Database error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for CredentialValidationError {}
+
+fn service_unavailable_response() -> Response {
+    api_err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Authentication service temporarily unavailable",
+    )
+    .into_response()
+}
+
 pub async fn auth_middleware(
     State(state): State<YAuthState>,
     jar: CookieJar,
@@ -251,11 +282,7 @@ pub async fn auth_middleware(
                         // never an unauthenticated 401 that would log out users
                         // or hide a DB outage.
                         crate::otel::record_error("user_lookup_failed", &e);
-                        return api_err(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "Authentication service temporarily unavailable",
-                        )
-                        .into_response();
+                        return service_unavailable_response();
                     }
                 }
             }
@@ -263,11 +290,7 @@ pub async fn auth_middleware(
             Err(e) => {
                 // #952 L5-4: session validation backend/DB error → 503, not 401.
                 crate::otel::record_error("session_validation_error", &e);
-                return api_err(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Authentication service temporarily unavailable",
-                )
-                .into_response();
+                return service_unavailable_response();
             }
         }
     }
@@ -284,23 +307,37 @@ pub async fn auth_middleware(
                 let is_machine = crate::plugins::bearer::is_machine_token(token);
                 #[cfg(feature = "oauth2-server")]
                 if is_machine {
-                    if let Ok(caller) =
-                        crate::plugins::bearer::validate_jwt_as_client(token, &state).await
+                    match crate::plugins::bearer::validate_jwt_as_client_checked(token, &state)
+                        .await
                     {
-                        record_machine_caller_on_span(&caller);
-                        req.extensions_mut().insert(caller);
-                        return next.run(req).await;
+                        Ok(caller) => {
+                            record_machine_caller_on_span(&caller);
+                            req.extensions_mut().insert(caller);
+                            return next.run(req).await;
+                        }
+                        Err(CredentialValidationError::Db(e)) => {
+                            crate::otel::record_error("bearer_client_validation_db_error", &e);
+                            return service_unavailable_response();
+                        }
+                        Err(CredentialValidationError::Invalid(_)) => {}
                     }
                 }
-                if !is_machine
-                    && let Ok(auth_user) = crate::plugins::bearer::validate_jwt(token, &state).await
-                {
-                    record_auth_user_on_span(&auth_user);
-                    let user_id = auth_user.id;
-                    req.extensions_mut().insert(auth_user);
-                    // Issue #91: stamp Principal::User for handler discriminate.
-                    req.extensions_mut().insert(Principal::User(user_id));
-                    return next.run(req).await;
+                if !is_machine {
+                    match crate::plugins::bearer::validate_jwt_checked(token, &state).await {
+                        Ok(auth_user) => {
+                            record_auth_user_on_span(&auth_user);
+                            let user_id = auth_user.id;
+                            req.extensions_mut().insert(auth_user);
+                            // Issue #91: stamp Principal::User for handler discriminate.
+                            req.extensions_mut().insert(Principal::User(user_id));
+                            return next.run(req).await;
+                        }
+                        Err(CredentialValidationError::Db(e)) => {
+                            crate::otel::record_error("bearer_validation_db_error", &e);
+                            return service_unavailable_response();
+                        }
+                        Err(CredentialValidationError::Invalid(_)) => {}
+                    }
                 }
             }
         }
@@ -311,26 +348,31 @@ pub async fn auth_middleware(
     #[allow(clippy::collapsible_if)]
     if let Some(api_key_header) = headers.get("x-api-key") {
         if let Ok(key_str) = api_key_header.to_str() {
-            if let Ok((auth_user, principal)) =
-                crate::plugins::api_key::validate_api_key(key_str, &state).await
-            {
-                record_auth_user_on_span(&auth_user);
-                // Issue #91: stamp service-account marker on the SERVER span
-                // so audit / dashboards can distinguish org-scoped traffic.
-                if let Principal::ServiceAccount {
-                    org_id,
-                    key_id,
-                    created_by,
-                } = &principal
-                {
-                    crate::otel::set_attribute("yauth.principal", "service_account");
-                    crate::otel::set_attribute("organization.id", org_id.to_string());
-                    crate::otel::set_attribute("api_key.id", key_id.to_string());
-                    crate::otel::set_attribute("api_key.created_by", created_by.to_string());
+            match crate::plugins::api_key::validate_api_key_checked(key_str, &state).await {
+                Ok((auth_user, principal)) => {
+                    record_auth_user_on_span(&auth_user);
+                    // Issue #91: stamp service-account marker on the SERVER span
+                    // so audit / dashboards can distinguish org-scoped traffic.
+                    if let Principal::ServiceAccount {
+                        org_id,
+                        key_id,
+                        created_by,
+                    } = &principal
+                    {
+                        crate::otel::set_attribute("yauth.principal", "service_account");
+                        crate::otel::set_attribute("organization.id", org_id.to_string());
+                        crate::otel::set_attribute("api_key.id", key_id.to_string());
+                        crate::otel::set_attribute("api_key.created_by", created_by.to_string());
+                    }
+                    req.extensions_mut().insert(auth_user);
+                    req.extensions_mut().insert(principal);
+                    return next.run(req).await;
                 }
-                req.extensions_mut().insert(auth_user);
-                req.extensions_mut().insert(principal);
-                return next.run(req).await;
+                Err(CredentialValidationError::Db(e)) => {
+                    crate::otel::record_error("api_key_validation_db_error", &e);
+                    return service_unavailable_response();
+                }
+                Err(CredentialValidationError::Invalid(_)) => {}
             }
         }
     }
@@ -642,5 +684,318 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "#952 L5-4: DB errors must return 503, not 401"
         );
+    }
+
+    #[cfg(all(feature = "memory-backend", feature = "bearer"))]
+    #[tokio::test]
+    async fn db_error_during_bearer_validation_returns_503_not_401() {
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        struct FailingRevocationRepo;
+        impl crate::repo::sealed::Sealed for FailingRevocationRepo {}
+        impl crate::repo::RevocationRepository for FailingRevocationRepo {
+            fn revoke_token(
+                &self,
+                _: &str,
+                _: std::time::Duration,
+            ) -> crate::repo::RepoFuture<'_, ()> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn is_token_revoked(&self, _: &str) -> crate::repo::RepoFuture<'_, bool> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+        }
+
+        struct FailingUserRepo;
+        impl crate::repo::sealed::Sealed for FailingUserRepo {}
+        impl crate::repo::UserRepository for FailingUserRepo {
+            fn find_by_id(
+                &self,
+                _: Uuid,
+            ) -> crate::repo::RepoFuture<'_, Option<crate::domain::User>> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn find_by_email(
+                &self,
+                _: &str,
+            ) -> crate::repo::RepoFuture<'_, Option<crate::domain::User>> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn create(
+                &self,
+                _: crate::domain::NewUser,
+            ) -> crate::repo::RepoFuture<'_, crate::domain::User> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn update(
+                &self,
+                _: Uuid,
+                _: crate::domain::UpdateUser,
+            ) -> crate::repo::RepoFuture<'_, crate::domain::User> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn delete(&self, _: Uuid) -> crate::repo::RepoFuture<'_, ()> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn any_exists(&self) -> crate::repo::RepoFuture<'_, bool> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn list(
+                &self,
+                _: Option<&str>,
+                _: i64,
+                _: i64,
+            ) -> crate::repo::RepoFuture<'_, (Vec<crate::domain::User>, i64)> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+        }
+
+        let backend = crate::backends::memory::InMemoryBackend::new();
+        let yauth = crate::YAuthBuilder::new(backend, crate::config::YAuthConfig::default())
+            .with_bearer(crate::config::BearerConfig {
+                jwt_secret: "test-secret-middleware-bearer-l5-4".into(),
+                access_token_ttl: std::time::Duration::from_secs(900),
+                refresh_token_ttl: std::time::Duration::from_secs(86400),
+                audience: None,
+                #[cfg(feature = "asymmetric-jwt")]
+                signing_algorithm: Default::default(),
+                #[cfg(feature = "asymmetric-jwt")]
+                signing_key_pem: None,
+                #[cfg(feature = "asymmetric-jwt")]
+                kid: None,
+            })
+            .build()
+            .await
+            .expect("build yauth");
+        let base_state = yauth.into_state();
+        let jwt_user = crate::plugins::bearer::JwtUser::new(
+            Uuid::now_v7(),
+            "bearer@example.com".into(),
+            "user".into(),
+        );
+        let (jwt, _) =
+            crate::plugins::bearer::create_jwt(&jwt_user, &base_state, None).expect("mint jwt");
+
+        // 1. Failing users repo during Bearer user lookup -> 503
+        let mut user_fail_state = base_state.clone();
+        user_fail_state.repos.users = Arc::new(FailingUserRepo);
+        let app = Router::new()
+            .route("/protected", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                user_fail_state.clone(),
+                auth_middleware,
+            ))
+            .with_state(user_fail_state);
+
+        let req = axum::http::Request::builder()
+            .uri("/protected")
+            .header("authorization", format!("Bearer {jwt}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "#952 L5-4: DB error in Bearer user lookup must return 503"
+        );
+
+        // Invalid signature still fails with 401 even when DB is down.
+        let bad_req = axum::http::Request::builder()
+            .uri("/protected")
+            .header("authorization", "Bearer not.a.valid.jwt")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let bad_resp = app.oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Failing revocations repo during Bearer JTI check -> 503
+        let mut rev_fail_state = base_state;
+        rev_fail_state.repos.revocations = Arc::new(FailingRevocationRepo);
+        let app2 = Router::new()
+            .route("/protected", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                rev_fail_state.clone(),
+                auth_middleware,
+            ))
+            .with_state(rev_fail_state);
+
+        let req2 = axum::http::Request::builder()
+            .uri("/protected")
+            .header("authorization", format!("Bearer {jwt}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp2 = app2.oneshot(req2).await.unwrap();
+        assert_eq!(
+            resp2.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "#952 L5-4: DB error in Bearer revocation lookup must return 503"
+        );
+    }
+
+    #[cfg(all(
+        feature = "memory-backend",
+        feature = "bearer",
+        feature = "oauth2-server"
+    ))]
+    #[tokio::test]
+    async fn db_error_during_bearer_client_validation_returns_503_not_401() {
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        struct FailingRevocationRepo;
+        impl crate::repo::sealed::Sealed for FailingRevocationRepo {}
+        impl crate::repo::RevocationRepository for FailingRevocationRepo {
+            fn revoke_token(
+                &self,
+                _: &str,
+                _: std::time::Duration,
+            ) -> crate::repo::RepoFuture<'_, ()> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn is_token_revoked(&self, _: &str) -> crate::repo::RepoFuture<'_, bool> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+        }
+
+        let backend = crate::backends::memory::InMemoryBackend::new();
+        let yauth = crate::YAuthBuilder::new(backend, crate::config::YAuthConfig::default())
+            .with_bearer(crate::config::BearerConfig {
+                jwt_secret: "test-secret-middleware-m2m-l5-4".into(),
+                access_token_ttl: std::time::Duration::from_secs(900),
+                refresh_token_ttl: std::time::Duration::from_secs(86400),
+                audience: None,
+                #[cfg(feature = "asymmetric-jwt")]
+                signing_algorithm: Default::default(),
+                #[cfg(feature = "asymmetric-jwt")]
+                signing_key_pem: None,
+                #[cfg(feature = "asymmetric-jwt")]
+                kid: None,
+            })
+            .build()
+            .await
+            .expect("build yauth");
+        let mut state = yauth.into_state();
+        let now = chrono::Utc::now().timestamp() as usize;
+        let claims = serde_json::json!({
+            "sub": "svc-client-1",
+            "client_id": "svc-client-1",
+            "jti": Uuid::now_v7().to_string(),
+            "iat": now,
+            "exp": now + 600,
+        });
+        let jwt = crate::auth::signing::sign_jwt(&claims, &state).expect("sign client jwt");
+        state.repos.revocations = Arc::new(FailingRevocationRepo);
+
+        let app = Router::new()
+            .route("/protected", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ))
+            .with_state(state);
+
+        let req = axum::http::Request::builder()
+            .uri("/protected")
+            .header("authorization", format!("Bearer {jwt}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "#952 L5-4: DB error in client_credentials JWT validation must return 503"
+        );
+    }
+
+    #[cfg(all(feature = "memory-backend", feature = "api-key"))]
+    #[tokio::test]
+    async fn db_error_during_api_key_validation_returns_503_not_401() {
+        use axum::{Router, routing::get};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        struct FailingApiKeyRepo;
+        impl crate::repo::sealed::Sealed for FailingApiKeyRepo {}
+        impl crate::repo::ApiKeyRepository for FailingApiKeyRepo {
+            fn find_by_prefix(
+                &self,
+                _: &str,
+            ) -> crate::repo::RepoFuture<'_, Option<crate::domain::ApiKey>> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn find_by_id_and_user(
+                &self,
+                _: Uuid,
+                _: Uuid,
+            ) -> crate::repo::RepoFuture<'_, Option<crate::domain::ApiKey>> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn list_by_user_id(
+                &self,
+                _: Uuid,
+            ) -> crate::repo::RepoFuture<'_, Vec<crate::domain::ApiKey>> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn create(&self, _: crate::domain::NewApiKey) -> crate::repo::RepoFuture<'_, ()> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn delete(&self, _: Uuid) -> crate::repo::RepoFuture<'_, ()> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+            fn update_last_used(&self, _: Uuid) -> crate::repo::RepoFuture<'_, ()> {
+                Box::pin(async { Err(crate::repo::RepoError::Internal("db down".into())) })
+            }
+        }
+
+        let backend = crate::backends::memory::InMemoryBackend::new();
+        let builder = crate::YAuthBuilder::new(backend, crate::config::YAuthConfig::default());
+        #[cfg(feature = "bearer")]
+        let builder = builder.with_bearer(crate::config::BearerConfig {
+            jwt_secret: "test-secret-middleware-apikey-l5-4".into(),
+            access_token_ttl: std::time::Duration::from_secs(900),
+            refresh_token_ttl: std::time::Duration::from_secs(86400),
+            audience: None,
+            #[cfg(feature = "asymmetric-jwt")]
+            signing_algorithm: Default::default(),
+            #[cfg(feature = "asymmetric-jwt")]
+            signing_key_pem: None,
+            #[cfg(feature = "asymmetric-jwt")]
+            kid: None,
+        });
+        let yauth = builder.build().await.expect("build yauth");
+        let mut state = yauth.into_state();
+        state.repos.api_keys = Arc::new(FailingApiKeyRepo);
+
+        let app = Router::new()
+            .route("/protected", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ))
+            .with_state(state);
+
+        let req = axum::http::Request::builder()
+            .uri("/protected")
+            .header("x-api-key", "yauth_12345678_secretpayload")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "#952 L5-4: DB error in API key validation must return 503"
+        );
+
+        // Malformed API key fails format check before hitting DB -> 401.
+        let bad_req = axum::http::Request::builder()
+            .uri("/protected")
+            .header("x-api-key", "not-a-yauth-key")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let bad_resp = app.oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

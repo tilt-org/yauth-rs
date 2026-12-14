@@ -249,11 +249,8 @@ async fn handle_unknown_email_login_failed(
     );
     let now = Utc::now().fixed_offset();
     let now_ts = now.timestamp();
-    let state_ttl = config
-        .attempt_window
-        .as_secs()
-        .max(config.max_lockout_duration.as_secs())
-        .max(60);
+    let attempt_ttl = config.attempt_window.as_secs().max(60);
+    let state_ttl = attempt_ttl.max(config.max_lockout_duration.as_secs());
 
     let existing = match repos.challenges.get_challenge(&key).await {
         Ok(v) => v,
@@ -331,13 +328,18 @@ async fn handle_unknown_email_login_failed(
         };
     }
 
+    let record_ttl = if lock_count > 0 {
+        state_ttl
+    } else {
+        attempt_ttl
+    };
     let val = serde_json::json!({
         "failed_count": new_failed_count,
         "lock_count": lock_count,
         "locked_until": serde_json::Value::Null,
         "updated_at": now_ts,
     });
-    if let Err(e) = repos.challenges.set_challenge(&key, val, state_ttl).await {
+    if let Err(e) = repos.challenges.set_challenge(&key, val, record_ttl).await {
         crate::otel::record_error("lockout_unknown_store_error", &e);
     }
 
@@ -889,5 +891,72 @@ mod tests {
         // lock_count 0 should use base duration
         let d = calculate_lockout_duration(&config, 0);
         assert_eq!(d, Duration::from_secs(300));
+    }
+
+    #[cfg(feature = "memory-backend")]
+    #[tokio::test]
+    async fn unknown_email_non_locked_uses_attempt_window_ttl_not_max_lockout() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingChallengeRepo {
+            store: Mutex<HashMap<String, serde_json::Value>>,
+            ttls: Mutex<Vec<u64>>,
+        }
+        impl crate::repo::sealed::Sealed for RecordingChallengeRepo {}
+        impl crate::repo::ChallengeRepository for RecordingChallengeRepo {
+            fn set_challenge(
+                &self,
+                key: &str,
+                value: serde_json::Value,
+                ttl_secs: u64,
+            ) -> crate::repo::RepoFuture<'_, ()> {
+                self.ttls.lock().unwrap().push(ttl_secs);
+                self.store.lock().unwrap().insert(key.to_string(), value);
+                Box::pin(async { Ok(()) })
+            }
+            fn get_challenge(
+                &self,
+                key: &str,
+            ) -> crate::repo::RepoFuture<'_, Option<serde_json::Value>> {
+                let v = self.store.lock().unwrap().get(key).cloned();
+                Box::pin(async move { Ok(v) })
+            }
+            fn delete_challenge(&self, key: &str) -> crate::repo::RepoFuture<'_, ()> {
+                self.store.lock().unwrap().remove(key);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let backend = crate::backends::memory::InMemoryBackend::new();
+        let mut repos = crate::repo::DatabaseBackend::repositories(&backend);
+        let recorder = Arc::new(RecordingChallengeRepo {
+            store: Mutex::new(HashMap::new()),
+            ttls: Mutex::new(Vec::new()),
+        });
+        repos.challenges = recorder.clone();
+
+        let config = test_config(); // attempt_window=900s, max_lockout_duration=86400s, max_failed_attempts=5
+
+        for attempt in 1..5 {
+            let resp =
+                handle_unknown_email_login_failed(&repos, &config, "ghost-ttl@example.com").await;
+            assert!(
+                matches!(resp, EventResponse::Continue),
+                "attempt {attempt} should continue"
+            );
+        }
+
+        // Attempts 1..4 (lock_count == 0, not locked) must persist with attempt_window (900s), not 24h.
+        assert_eq!(*recorder.ttls.lock().unwrap(), vec![900, 900, 900, 900]);
+
+        // Attempt 5 locks the unknown email and extends TTL to max_lockout_duration (86400s).
+        let resp =
+            handle_unknown_email_login_failed(&repos, &config, "ghost-ttl@example.com").await;
+        assert!(matches!(resp, EventResponse::Block { status: 423, .. }));
+        assert_eq!(
+            *recorder.ttls.lock().unwrap(),
+            vec![900, 900, 900, 900, 86400]
+        );
     }
 }

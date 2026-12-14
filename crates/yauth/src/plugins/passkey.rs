@@ -529,12 +529,19 @@ async fn login_finish(
                 api_err(StatusCode::UNAUTHORIZED, "Authentication failed")
             })?;
 
-        let creds = state
-            .repos
-            .passkeys
-            .find_by_user_id(user_id)
-            .await
-            .unwrap_or_default();
+        let creds = match state.repos.passkeys.find_by_user_id(user_id).await {
+            Ok(creds) => creds,
+            Err(e) => {
+                crate::otel::record_error("passkey_credentials_lookup_failed", &e);
+                tracing::warn!(
+                    target: "yauth::passkey",
+                    user_id = %user_id,
+                    error = %e,
+                    "passkey_credentials_lookup_failed"
+                );
+                Vec::new()
+            }
+        };
 
         (user_id, auth_result, creds)
     };

@@ -36,6 +36,13 @@ pub struct YAuthState {
     /// sub-only deployments.
     #[cfg(feature = "oauth")]
     pub oauth_allow_email_linking: bool,
+    /// OAuth provider names whose omitted (`None`) `email_verified` claim is
+    /// treated as verified (e.g. Microsoft Entra ID). Explicit `Some(false)` is
+    /// never treated as verified, and unlisted providers fail closed when
+    /// `email_verified` is absent. Configured via
+    /// [`crate::YAuthBuilder::with_oauth_trusted_email_providers`].
+    #[cfg(feature = "oauth")]
+    pub oauth_trusted_email_providers: std::collections::HashSet<String>,
     #[cfg(feature = "magic-link")]
     pub magic_link_config: crate::config::MagicLinkConfig,
     #[cfg(feature = "oauth2-server")]
