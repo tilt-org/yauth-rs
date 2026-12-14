@@ -121,6 +121,8 @@ pub struct YAuthBuilder {
     mfa_config: Option<config::MfaConfig>,
     #[cfg(feature = "oauth")]
     oauth_config: Option<config::OAuthConfig>,
+    #[cfg(feature = "oauth")]
+    oauth_allow_email_linking: bool,
     #[cfg(feature = "bearer")]
     bearer_config: Option<config::BearerConfig>,
     #[cfg(feature = "magic-link")]
@@ -163,6 +165,8 @@ impl YAuthBuilder {
             mfa_config: None,
             #[cfg(feature = "oauth")]
             oauth_config: None,
+            #[cfg(feature = "oauth")]
+            oauth_allow_email_linking: true,
             #[cfg(feature = "bearer")]
             bearer_config: None,
             #[cfg(feature = "magic-link")]
@@ -267,6 +271,15 @@ impl YAuthBuilder {
     #[cfg(feature = "oauth")]
     pub fn with_oauth(mut self, config: config::OAuthConfig) -> Self {
         self.oauth_config = Some(config);
+        self
+    }
+
+    /// Control whether OAuth callbacks may auto-link an unknown `(provider, sub)`
+    /// onto an existing user row by verified email when no prior link exists for
+    /// that provider (security audit ADMIN-3). Defaults to `true`.
+    #[cfg(feature = "oauth")]
+    pub fn with_oauth_email_linking(mut self, allow: bool) -> Self {
+        self.oauth_allow_email_linking = allow;
         self
     }
 
@@ -490,6 +503,8 @@ impl YAuthBuilder {
                 .unwrap_or_else(|| config::OAuthConfig {
                     providers: Vec::new(),
                 }),
+            #[cfg(feature = "oauth")]
+            oauth_allow_email_linking: self.oauth_allow_email_linking,
             #[cfg(feature = "magic-link")]
             magic_link_config: self.magic_link_config.clone().unwrap_or_default(),
             #[cfg(feature = "oauth2-server")]

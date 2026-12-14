@@ -228,4 +228,18 @@ impl OauthStateRepository for MysqlOauthStateRepo {
             Ok(result.map(|r| r.into_domain()))
         })
     }
+
+    fn delete_expired(&self) -> RepoFuture<'_, u64> {
+        Box::pin(async move {
+            let mut c = get_conn(&self.pool).await?;
+            let now = chrono::Utc::now().naive_utc();
+            let deleted = diesel::delete(
+                yauth_oauth_states::table.filter(yauth_oauth_states::expires_at.le(now)),
+            )
+            .execute(&mut *c)
+            .await
+            .map_err(diesel_err)?;
+            Ok(deleted as u64)
+        })
+    }
 }

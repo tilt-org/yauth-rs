@@ -186,4 +186,18 @@ impl OauthStateRepository for DieselOauthStateRepo {
             }
         })
     }
+
+    fn delete_expired(&self) -> RepoFuture<'_, u64> {
+        Box::pin(async move {
+            let mut conn = get_conn(&self.pool).await?;
+            let now = chrono::Utc::now().fixed_offset();
+            let deleted = diesel::delete(
+                yauth_oauth_states::table.filter(yauth_oauth_states::expires_at.le(now)),
+            )
+            .execute(&mut conn)
+            .await
+            .map_err(diesel_err)?;
+            Ok(deleted as u64)
+        })
+    }
 }

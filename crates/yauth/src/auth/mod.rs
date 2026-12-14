@@ -1,3 +1,4 @@
+pub mod client_ip;
 #[cfg(all(feature = "asymmetric-jwt", feature = "oauth2-server"))]
 pub mod client_keys;
 pub mod crypto;

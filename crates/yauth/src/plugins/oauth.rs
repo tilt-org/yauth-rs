@@ -1,18 +1,20 @@
 use axum::{
     Extension, Json, Router,
     extract::{Path, Query, State},
-    http::{StatusCode, header::SET_COOKIE},
-    response::{IntoResponse, Redirect, Response},
+    http::{HeaderMap, StatusCode, header::SET_COOKIE},
+    response::{AppendHeaders, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
+use axum_extra::extract::cookie::CookieJar;
 use oauth2::basic::BasicClient;
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet, EndpointSet,
-    RedirectUrl, Scope, TokenResponse, TokenUrl,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::client_ip::rate_limit_ip_key;
 use crate::auth::session::session_set_cookie;
 use crate::auth::{crypto, session};
 use crate::config::OAuthProviderConfig;
@@ -22,6 +24,9 @@ use crate::plugin::{AuthEvent, EventResponse, PluginContext, YAuthPlugin};
 use crate::state::YAuthState;
 
 const STATE_EXPIRY_MINUTES: i64 = 10;
+const OAUTH_STATE_COOKIE: &str = "yauth_oauth_state";
+const OAUTH_AUTHORIZE_RATE_LIMIT_MAX: u32 = 30;
+const OAUTH_AUTHORIZE_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 
 pub struct OAuthPlugin;
 
@@ -79,6 +84,7 @@ pub struct CallbackBody {
 struct ProviderUserInfo {
     id: String,
     email: Option<String>,
+    email_verified: Option<bool>,
     name: Option<String>,
 }
 
@@ -171,13 +177,90 @@ fn build_oauth_client(
     Ok(client)
 }
 
-/// Store a state parameter in the database with a 10-minute expiry.
+fn oauth_pkce_key(state_token: &str) -> String {
+    format!("oauth_pkce:{state_token}")
+}
+
+/// Build the HttpOnly cookie that binds an OAuth `state` parameter to the
+/// initiating browser (security audit ADMIN-16: Login CSRF defense).
+fn oauth_state_set_cookie(state: &YAuthState, state_token: &str) -> String {
+    let mut parts = vec![
+        format!("{OAUTH_STATE_COOKIE}={state_token}"),
+        "HttpOnly".to_string(),
+        "SameSite=Lax".to_string(),
+        "Path=/".to_string(),
+        format!("Max-Age={}", STATE_EXPIRY_MINUTES * 60),
+    ];
+    if state.config.secure_cookies {
+        parts.push("Secure".to_string());
+    }
+    if let Some(domain) = state.config.cookie_domain.domain() {
+        parts.push(format!("Domain={domain}"));
+    }
+    parts.join("; ")
+}
+
+/// Expire the browser-bound OAuth state cookie once the callback completes.
+fn clear_oauth_state_cookie(state: &YAuthState) -> String {
+    let mut parts = vec![
+        format!("{OAUTH_STATE_COOKIE}="),
+        "HttpOnly".to_string(),
+        "SameSite=Lax".to_string(),
+        "Path=/".to_string(),
+        "Max-Age=0".to_string(),
+    ];
+    if state.config.secure_cookies {
+        parts.push("Secure".to_string());
+    }
+    if let Some(domain) = state.config.cookie_domain.domain() {
+        parts.push(format!("Domain={domain}"));
+    }
+    parts.join("; ")
+}
+
+/// Normalize a URL to `(scheme, host, effective_port)` for exact origin
+/// comparison. Rejects non-HTTP(S) schemes, userinfo (`user:pass@host`),
+/// and hostless URLs.
+fn normalize_origin(raw: &str) -> Option<(String, String, u16)> {
+    let parsed = oauth2::url::Url::parse(raw).ok()?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let port = parsed.port_or_known_default()?;
+    Some((scheme, host, port))
+}
+
+/// Verify that `candidate` is an HTTP(S) URL whose normalized origin
+/// `(scheme, host, port)` exactly matches one of `trusted_origins`
+/// (security audit ADMIN-8: defeats prefix-match open redirects such as
+/// `https://app.example.com.evil.com` or `https://app.example.com@evil.com`).
+pub(crate) fn is_trusted_redirect_url(candidate: &str, trusted_origins: &[String]) -> bool {
+    let Some(target) = normalize_origin(candidate) else {
+        return false;
+    };
+    trusted_origins
+        .iter()
+        .filter_map(|origin| normalize_origin(origin))
+        .any(|allowed| allowed == target)
+}
+
+/// Store a state parameter in the database with a 10-minute expiry, purging
+/// expired rows opportunistically (security audit ADMIN-13).
 async fn store_state(
     state: &YAuthState,
     state_token: &str,
     provider: &str,
     redirect_url: Option<&str>,
 ) -> Result<(), ApiError> {
+    if let Err(e) = state.repos.oauth_states.delete_expired().await {
+        crate::otel::record_error("oauth_state_purge_failed", &e);
+    }
+
     let expires_at = chrono::Utc::now() + chrono::Duration::minutes(STATE_EXPIRY_MINUTES);
 
     let new_state = crate::domain::NewOauthState {
@@ -303,13 +386,23 @@ fn parse_userinfo(provider: &str, json: &serde_json::Value) -> Result<ProviderUs
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
+    let email_verified = json
+        .get("email_verified")
+        .or_else(|| json.get("verified_email"))
+        .and_then(|v| v.as_bool());
+
     let name = json
         .get("name")
         .or_else(|| json.get("login"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    Ok(ProviderUserInfo { id, email, name })
+    Ok(ProviderUserInfo {
+        id,
+        email,
+        email_verified,
+        name,
+    })
 }
 
 /// Fetch user info from the provider using the access token.
@@ -508,8 +601,23 @@ async fn handle_callback(
         provider
     );
 
-    // 4. Build OAuth client and exchange code for token
+    // 4. Build OAuth client and exchange code for token (with PKCE verifier if stored)
     let client = build_oauth_client(provider_config, &redirect_uri)?;
+
+    let pkce_key = oauth_pkce_key(state_param);
+    let pkce_verifier = match state.repos.challenges.get_challenge(&pkce_key).await {
+        Ok(Some(v)) => {
+            let _ = state.repos.challenges.delete_challenge(&pkce_key).await;
+            v.get("verifier")
+                .and_then(|s| s.as_str())
+                .map(|s| PkceCodeVerifier::new(s.to_string()))
+        }
+        Ok(None) => None,
+        Err(e) => {
+            crate::otel::record_error("oauth_pkce_lookup_failed", &e);
+            None
+        }
+    };
 
     let http_client = reqwest::ClientBuilder::new()
         .redirect(reqwest::redirect::Policy::none())
@@ -519,17 +627,18 @@ async fn handle_callback(
             api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
         })?;
 
-    let token_result = client
-        .exchange_code(AuthorizationCode::new(code.to_string()))
-        .request_async(&http_client)
-        .await
-        .map_err(|e| {
-            crate::otel::record_error("oauth_token_exchange_failed", &e);
-            api_err(
-                StatusCode::BAD_GATEWAY,
-                "Failed to exchange authorization code",
-            )
-        })?;
+    let mut exchange = client.exchange_code(AuthorizationCode::new(code.to_string()));
+    if let Some(verifier) = pkce_verifier {
+        exchange = exchange.set_pkce_verifier(verifier);
+    }
+
+    let token_result = exchange.request_async(&http_client).await.map_err(|e| {
+        crate::otel::record_error("oauth_token_exchange_failed", &e);
+        api_err(
+            StatusCode::BAD_GATEWAY,
+            "Failed to exchange authorization code",
+        )
+    })?;
 
     let access_token = token_result.access_token().secret().clone();
     let refresh_token = token_result.refresh_token().map(|t| t.secret().clone());
@@ -542,8 +651,12 @@ async fn handle_callback(
     let mut userinfo = parse_userinfo(provider, &userinfo_json)?;
 
     // 5b. If email is missing and an emails_url is configured, try fetching from there.
-    if let (None, Some(emails_url)) = (&userinfo.email, &provider_config.emails_url) {
-        userinfo.email = fetch_primary_email(emails_url, &access_token).await.ok();
+    // `fetch_primary_email` only returns emails marked `verified: true`.
+    if let (None, Some(emails_url)) = (&userinfo.email, &provider_config.emails_url)
+        && let Ok(verified_email) = fetch_primary_email(emails_url, &access_token).await
+    {
+        userinfo.email = Some(verified_email);
+        userinfo.email_verified = Some(true);
     }
 
     // 6. Check if this is an account-linking callback
@@ -752,6 +865,42 @@ async fn handle_callback(
         })?;
 
         let (uid, display_name, email_verified, role) = if let Some(existing) = existing_user {
+            // Security audit ADMIN-3: never let a mutable/unverified OIDC
+            // email claim hijack an existing account or replace an already
+            // bound subject for this provider.
+            if existing.banned {
+                return Err(api_err(StatusCode::FORBIDDEN, "Account suspended"));
+            }
+            if !existing.can_authenticate(chrono::Utc::now().naive_utc()) {
+                return Err(api_err(StatusCode::FORBIDDEN, "Account is not active"));
+            }
+            if !state.oauth_allow_email_linking {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "Automatic account linking by email is disabled",
+                ));
+            }
+            let existing_provider_link = state
+                .repos
+                .oauth_accounts
+                .find_by_user_and_provider(existing.id, provider)
+                .await
+                .map_err(|e| {
+                    crate::otel::record_error("db_error", &e);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                })?;
+            if existing_provider_link.is_some() {
+                return Err(api_err(
+                    StatusCode::CONFLICT,
+                    "An account with this email is already linked to a different identity for this provider",
+                ));
+            }
+            if userinfo.email_verified != Some(true) || !existing.email_verified {
+                return Err(api_err(
+                    StatusCode::FORBIDDEN,
+                    "A verified email address is required to link an existing account",
+                ));
+            }
             (
                 existing.id,
                 existing.display_name,
@@ -880,21 +1029,35 @@ async fn handle_callback(
 
 async fn authorize(
     State(state): State<YAuthState>,
+    headers: HeaderMap,
     Path(provider): Path<String>,
     Query(query): Query<AuthorizeQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // Security audit ADMIN-13: throttle anonymous authorize requests per
+    // client IP (/64 IPv6 aggregated) so callers cannot flood yauth_oauth_states.
+    let ip_key = rate_limit_ip_key(&headers);
+    if !state
+        .repos
+        .rate_limits
+        .check_rate_limit(
+            &format!("oauth_authorize:{ip_key}"),
+            OAUTH_AUTHORIZE_RATE_LIMIT_MAX,
+            OAUTH_AUTHORIZE_RATE_LIMIT_WINDOW_SECS,
+        )
+        .await
+        .map(|r| r.allowed)
+        .unwrap_or(true)
+    {
+        return Err(api_err(StatusCode::TOO_MANY_REQUESTS, "Too many requests"));
+    }
+
     let provider_config = find_provider_config(&state, &provider)?;
 
-    // Validate redirect_url against trusted origins to prevent open redirects
-    if let Some(ref url) = query.redirect_url {
-        let trusted = state
-            .config
-            .trusted_origins
-            .iter()
-            .any(|origin| url.starts_with(origin));
-        if !trusted {
-            return Err(api_err(StatusCode::BAD_REQUEST, "Invalid redirect URL"));
-        }
+    // Validate redirect_url against normalized trusted origins to prevent open redirects (ADMIN-8)
+    if let Some(ref url) = query.redirect_url
+        && !is_trusted_redirect_url(url, &state.config.trusted_origins)
+    {
+        return Err(api_err(StatusCode::BAD_REQUEST, "Invalid redirect URL"));
     }
 
     let state_token = crypto::generate_token();
@@ -906,6 +1069,22 @@ async fn authorize(
     )
     .await?;
 
+    // Security audit ADMIN-16: PKCE S256 (verifier kept server-side keyed on state)
+    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+    state
+        .repos
+        .challenges
+        .set_challenge(
+            &oauth_pkce_key(&state_token),
+            serde_json::json!({ "verifier": pkce_verifier.secret() }),
+            (STATE_EXPIRY_MINUTES * 60) as u64,
+        )
+        .await
+        .map_err(|e| {
+            crate::otel::record_error("oauth_pkce_store_failed", &e);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        })?;
+
     let redirect_uri = format!(
         "{}/oauth/{}/callback",
         state.config.base_url.trim_end_matches('/'),
@@ -914,7 +1093,9 @@ async fn authorize(
     let client = build_oauth_client(provider_config, &redirect_uri)?;
 
     let state_token_clone = state_token.clone();
-    let mut auth_request = client.authorize_url(move || CsrfToken::new(state_token_clone));
+    let mut auth_request = client
+        .authorize_url(move || CsrfToken::new(state_token_clone))
+        .set_pkce_challenge(pkce_challenge);
     for scope in &provider_config.scopes {
         auth_request = auth_request.add_scope(Scope::new(scope.clone()));
     }
@@ -930,11 +1111,16 @@ async fn authorize(
         #[cfg(not(feature = "telemetry"))]
         vec![],
     );
-    Ok(Redirect::temporary(auth_url.as_str()))
+    // Bind OAuth state to an HttpOnly cookie in the initiating browser (ADMIN-16).
+    Ok((
+        [(SET_COOKIE, oauth_state_set_cookie(&state, &state_token))],
+        Redirect::temporary(auth_url.as_str()),
+    ))
 }
 
 async fn callback_get(
     State(state): State<YAuthState>,
+    jar: CookieJar,
     Path(provider): Path<String>,
     Query(query): Query<CallbackQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
@@ -969,35 +1155,51 @@ async fn callback_get(
         .as_deref()
         .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Missing state parameter"))?;
 
+    // Security audit ADMIN-16 (Login CSRF): verify the callback browser holds
+    // the HttpOnly state cookie minted on /authorize before consuming state.
+    let state_cookie = jar
+        .get(OAUTH_STATE_COOKIE)
+        .map(|c| c.value())
+        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "Missing OAuth state cookie"))?;
+    if !crypto::constant_time_eq(state_cookie.as_bytes(), state_param.as_bytes()) {
+        crate::otel::add_event("oauth_state_cookie_mismatch", vec![]);
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "OAuth state cookie mismatch",
+        ));
+    }
+
+    let clear_state = clear_oauth_state_cookie(&state);
     let result = handle_callback(&state, &provider, code, state_param).await?;
 
     let token = match result.authentication {
         CallbackAuthentication::Session(token) => token,
         CallbackAuthentication::MfaRequired(pending_session_id) => {
-            return Ok(mfa_required_response(pending_session_id, result.user));
+            return Ok((
+                AppendHeaders([(SET_COOKIE, clear_state)]),
+                mfa_required_response(pending_session_id, result.user),
+            )
+                .into_response());
         }
     };
 
+    let session_cookie = session_set_cookie(&state, &token, state.config.session_ttl);
+
     if let Some(ref url) = result.redirect_url
         && !url.starts_with("link:")
+        && is_trusted_redirect_url(url, &state.config.trusted_origins)
     {
         let separator = if url.contains('?') { '&' } else { '?' };
         let redirect_with_session = format!("{}{}authenticated=true", url, separator);
         return Ok((
-            [(
-                SET_COOKIE,
-                session_set_cookie(&state, &token, state.config.session_ttl),
-            )],
+            AppendHeaders([(SET_COOKIE, session_cookie), (SET_COOKIE, clear_state)]),
             Redirect::temporary(&redirect_with_session),
         )
             .into_response());
     }
 
     Ok((
-        [(
-            SET_COOKIE,
-            session_set_cookie(&state, &token, state.config.session_ttl),
-        )],
+        AppendHeaders([(SET_COOKIE, session_cookie), (SET_COOKIE, clear_state)]),
         Json(OAuthAuthResponse { user: result.user }),
     )
         .into_response())
@@ -1134,7 +1336,7 @@ async fn start_link(
     State(state): State<YAuthState>,
     Extension(user): Extension<AuthUser>,
     Path(provider): Path<String>,
-) -> Result<Json<AuthorizeResponse>, ApiError> {
+) -> Result<impl IntoResponse, ApiError> {
     let provider_config = find_provider_config(&state, &provider)?;
 
     let existing = state
@@ -1158,6 +1360,21 @@ async fn start_link(
     let link_marker = format!("link:{}", user.id);
     store_state(&state, &state_token, &provider, Some(&link_marker)).await?;
 
+    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+    state
+        .repos
+        .challenges
+        .set_challenge(
+            &oauth_pkce_key(&state_token),
+            serde_json::json!({ "verifier": pkce_verifier.secret() }),
+            (STATE_EXPIRY_MINUTES * 60) as u64,
+        )
+        .await
+        .map_err(|e| {
+            crate::otel::record_error("oauth_pkce_store_failed", &e);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        })?;
+
     let redirect_uri = format!(
         "{}/oauth/{}/callback",
         state.config.base_url.trim_end_matches('/'),
@@ -1166,7 +1383,9 @@ async fn start_link(
     let client = build_oauth_client(provider_config, &redirect_uri)?;
 
     let state_token_clone = state_token.clone();
-    let mut auth_request = client.authorize_url(move || CsrfToken::new(state_token_clone));
+    let mut auth_request = client
+        .authorize_url(move || CsrfToken::new(state_token_clone))
+        .set_pkce_challenge(pkce_challenge);
     for scope in &provider_config.scopes {
         auth_request = auth_request.add_scope(Scope::new(scope.clone()));
     }
@@ -1183,9 +1402,12 @@ async fn start_link(
         vec![],
     );
 
-    Ok(Json(AuthorizeResponse {
-        auth_url: auth_url.to_string(),
-    }))
+    Ok((
+        [(SET_COOKIE, oauth_state_set_cookie(&state, &state_token))],
+        Json(AuthorizeResponse {
+            auth_url: auth_url.to_string(),
+        }),
+    ))
 }
 
 #[cfg(test)]

@@ -29,6 +29,13 @@ pub struct YAuthState {
     pub mfa_config: crate::config::MfaConfig,
     #[cfg(feature = "oauth")]
     pub oauth_config: crate::config::OAuthConfig,
+    /// Whether OAuth callback may auto-link a new `(provider, sub)` onto an
+    /// existing user by verified email when that user has no prior link for
+    /// `provider` (security audit ADMIN-3). Defaults to `true`; disable via
+    /// [`crate::YAuthBuilder::with_oauth_email_linking(false)`] on strict
+    /// sub-only deployments.
+    #[cfg(feature = "oauth")]
+    pub oauth_allow_email_linking: bool,
     #[cfg(feature = "magic-link")]
     pub magic_link_config: crate::config::MagicLinkConfig,
     #[cfg(feature = "oauth2-server")]
