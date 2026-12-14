@@ -334,8 +334,8 @@ async fn fetch_userinfo(
         })?;
 
     if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        #[cfg(feature = "telemetry")]
+        let (status, body) = (resp.status(), resp.text().await.unwrap_or_default());
         crate::otel::add_event(
             "oauth_userinfo_error",
             #[cfg(feature = "telemetry")]

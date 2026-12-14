@@ -1,0 +1,6 @@
+# Pinned to match tilt-org/frontend's rust-toolchain.toml so local checks and
+# fork CI run on the exact same compiler, rustfmt, and clippy version.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
