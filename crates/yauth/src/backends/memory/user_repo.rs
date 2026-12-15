@@ -22,6 +22,114 @@ impl InMemoryUserRepo {
     pub(crate) fn new(storage: Storage) -> Self {
         Self { storage }
     }
+
+    async fn cascade_delete_related(
+        &self,
+        id: Uuid,
+        #[cfg(feature = "magic-link")] user_email: Option<String>,
+        #[cfg(not(feature = "magic-link"))] _user_email: Option<String>,
+    ) {
+        // Cascade: sessions (persistent session table)
+        {
+            let mut map = self.storage.sessions.write().unwrap();
+            map.retain(|_, s| s.user_id != id);
+        }
+
+        // Cascade: session_ops (ephemeral session store)
+        {
+            let mut map = self.storage.session_ops.write().await;
+            map.retain(|_, s| s.user_id != id);
+        }
+
+        // Cascade: email-password entities
+        #[cfg(feature = "email-password")]
+        {
+            {
+                let mut map = self.storage.passwords.write().unwrap();
+                map.remove(&id);
+            }
+            {
+                let mut map = self.storage.email_verifications.write().unwrap();
+                map.retain(|_, v| v.user_id != id);
+            }
+            {
+                let mut map = self.storage.password_resets.write().unwrap();
+                map.retain(|_, r| r.user_id != id);
+            }
+        }
+
+        // Cascade: passkeys
+        #[cfg(feature = "passkey")]
+        {
+            let mut map = self.storage.passkeys.write().unwrap();
+            map.retain(|_, p| p.user_id != id);
+        }
+
+        // Cascade: MFA
+        #[cfg(feature = "mfa")]
+        {
+            {
+                let mut map = self.storage.totp_secrets.write().unwrap();
+                map.retain(|_, t| t.user_id != id);
+            }
+            {
+                let mut map = self.storage.backup_codes.write().unwrap();
+                map.retain(|_, b| b.user_id != id);
+            }
+        }
+
+        // Cascade: OAuth accounts
+        #[cfg(feature = "oauth")]
+        {
+            let mut map = self.storage.oauth_accounts.write().unwrap();
+            map.retain(|_, o| o.user_id != id);
+        }
+
+        // Cascade: API keys
+        #[cfg(feature = "api-key")]
+        {
+            let mut map = self.storage.api_keys.write().unwrap();
+            // Issue #91: cascade only user-scoped keys; org-scoped
+            // keys survive their creator (the org outlives the user).
+            map.retain(|_, k| k.user_id != Some(id));
+        }
+
+        // Cascade: refresh tokens
+        #[cfg(feature = "bearer")]
+        {
+            let mut map = self.storage.refresh_tokens.write().unwrap();
+            map.retain(|_, t| t.user_id != id);
+        }
+
+        // Cascade: account locks + unlock tokens
+        #[cfg(feature = "account-lockout")]
+        {
+            {
+                let mut map = self.storage.account_locks.write().unwrap();
+                map.retain(|_, l| l.user_id != id);
+            }
+            {
+                let mut map = self.storage.unlock_tokens.write().unwrap();
+                map.retain(|_, t| t.user_id != id);
+            }
+        }
+
+        // Cascade: magic links (keyed by email, not user_id)
+        #[cfg(feature = "magic-link")]
+        if let Some(ref email) = user_email {
+            let mut map = self.storage.magic_links.write().unwrap();
+            map.retain(|_, l| l.email.to_lowercase() != *email);
+        }
+
+        // Cascade: external identities (issue #93). When a user is
+        // deleted their linked IdP identities go with them — re-linking
+        // is the (new) user's job, never an inherited credential.
+        #[cfg(feature = "organizations")]
+        {
+            let mut map = self.storage.external_identities.write().unwrap();
+            map.retain(|_, x| x.user_id != id);
+        }
+    }
 }
 
 impl sealed::Sealed for InMemoryUserRepo {}
@@ -125,121 +233,85 @@ impl UserRepository for InMemoryUserRepo {
 
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()> {
         Box::pin(async move {
-            // Look up user email before removal (needed for magic link cascade)
-            #[cfg(feature = "magic-link")]
             let user_email = {
-                let map = self.storage.users.read().unwrap();
-                map.get(&id).map(|u| u.email.to_lowercase())
-            };
-
-            // Remove the user
-            {
                 let mut map = self.storage.users.write().unwrap();
-                map.remove(&id);
-            }
-
-            // Cascade: sessions (persistent session table)
-            {
-                let mut map = self.storage.sessions.write().unwrap();
-                map.retain(|_, s| s.user_id != id);
-            }
-
-            // Cascade: session_ops (ephemeral session store)
-            {
-                let mut map = self.storage.session_ops.write().await;
-                map.retain(|_, s| s.user_id != id);
-            }
-
-            // Cascade: email-password entities
-            #[cfg(feature = "email-password")]
-            {
-                {
-                    let mut map = self.storage.passwords.write().unwrap();
-                    map.remove(&id);
-                }
-                {
-                    let mut map = self.storage.email_verifications.write().unwrap();
-                    map.retain(|_, v| v.user_id != id);
-                }
-                {
-                    let mut map = self.storage.password_resets.write().unwrap();
-                    map.retain(|_, r| r.user_id != id);
-                }
-            }
-
-            // Cascade: passkeys
-            #[cfg(feature = "passkey")]
-            {
-                let mut map = self.storage.passkeys.write().unwrap();
-                map.retain(|_, p| p.user_id != id);
-            }
-
-            // Cascade: MFA
-            #[cfg(feature = "mfa")]
-            {
-                {
-                    let mut map = self.storage.totp_secrets.write().unwrap();
-                    map.retain(|_, t| t.user_id != id);
-                }
-                {
-                    let mut map = self.storage.backup_codes.write().unwrap();
-                    map.retain(|_, b| b.user_id != id);
-                }
-            }
-
-            // Cascade: OAuth accounts
-            #[cfg(feature = "oauth")]
-            {
-                let mut map = self.storage.oauth_accounts.write().unwrap();
-                map.retain(|_, o| o.user_id != id);
-            }
-
-            // Cascade: API keys
-            #[cfg(feature = "api-key")]
-            {
-                let mut map = self.storage.api_keys.write().unwrap();
-                // Issue #91: cascade only user-scoped keys; org-scoped
-                // keys survive their creator (the org outlives the user).
-                map.retain(|_, k| k.user_id != Some(id));
-            }
-
-            // Cascade: refresh tokens
-            #[cfg(feature = "bearer")]
-            {
-                let mut map = self.storage.refresh_tokens.write().unwrap();
-                map.retain(|_, t| t.user_id != id);
-            }
-
-            // Cascade: account locks + unlock tokens
-            #[cfg(feature = "account-lockout")]
-            {
-                {
-                    let mut map = self.storage.account_locks.write().unwrap();
-                    map.retain(|_, l| l.user_id != id);
-                }
-                {
-                    let mut map = self.storage.unlock_tokens.write().unwrap();
-                    map.retain(|_, t| t.user_id != id);
-                }
-            }
-
-            // Cascade: magic links (keyed by email, not user_id)
-            #[cfg(feature = "magic-link")]
-            if let Some(ref email) = user_email {
-                let mut map = self.storage.magic_links.write().unwrap();
-                map.retain(|_, l| l.email.to_lowercase() != *email);
-            }
-
-            // Cascade: external identities (issue #93). When a user is
-            // deleted their linked IdP identities go with them — re-linking
-            // is the (new) user's job, never an inherited credential.
-            #[cfg(feature = "organizations")]
-            {
-                let mut map = self.storage.external_identities.write().unwrap();
-                map.retain(|_, x| x.user_id != id);
-            }
-
+                map.remove(&id).map(|u| u.email.to_lowercase())
+            };
+            self.cascade_delete_related(id, user_email).await;
             Ok(())
+        })
+    }
+
+    fn delete_if_unverified(&self, id: Uuid) -> RepoFuture<'_, bool> {
+        Box::pin(async move {
+            let removed_email = {
+                let mut map = self.storage.users.write().unwrap();
+                match map.get(&id) {
+                    Some(u) if !u.email_verified => {
+                        let removed = map.remove(&id);
+                        Some(removed.map(|u| u.email.to_lowercase()))
+                    }
+                    _ => None,
+                }
+            };
+            let Some(user_email) = removed_email else {
+                return Ok(false);
+            };
+            self.cascade_delete_related(id, user_email).await;
+            Ok(true)
+        })
+    }
+
+    fn mark_verified_if_unverified(
+        &self,
+        id: Uuid,
+        clear_display_name: bool,
+    ) -> RepoFuture<'_, bool> {
+        Box::pin(async move {
+            let mut map = self.storage.users.write().unwrap();
+            let Some(user) = map.get_mut(&id) else {
+                return Ok(false);
+            };
+            if user.email_verified {
+                return Ok(false);
+            }
+            user.email_verified = true;
+            if clear_display_name {
+                user.display_name = None;
+            }
+            user.updated_at = Utc::now().naive_utc();
+            Ok(true)
+        })
+    }
+
+    #[cfg(feature = "email-password")]
+    fn mark_verified_and_replace_password_if_unverified<'a>(
+        &'a self,
+        id: Uuid,
+        clear_display_name: bool,
+        replacement_password_hash: Option<String>,
+        _passwords: &'a dyn crate::repo::PasswordRepository,
+    ) -> RepoFuture<'a, bool> {
+        Box::pin(async move {
+            let mut users = self.storage.users.write().unwrap();
+            let Some(user) = users.get_mut(&id) else {
+                return Ok(false);
+            };
+            if user.email_verified {
+                return Ok(false);
+            }
+            if let Some(password_hash) = replacement_password_hash {
+                let mut passwords = self.storage.passwords.write().unwrap();
+                if let Some(existing) = passwords.get_mut(&id) {
+                    existing.password_hash = password_hash;
+                }
+            }
+            user.email_verified = true;
+            if clear_display_name {
+                user.display_name = None;
+            }
+            user.updated_at = Utc::now().naive_utc();
+            Ok(true)
         })
     }
 

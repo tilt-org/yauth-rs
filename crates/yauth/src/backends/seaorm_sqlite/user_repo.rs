@@ -3,6 +3,8 @@ use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{ActiveModelTrait, ExprTrait, QueryOrder, QuerySelect, Set};
 use uuid::Uuid;
 
+#[cfg(feature = "email-password")]
+use super::entities::passwords;
 use super::entities::{sessions, users};
 use super::{sea_conflict, sea_err};
 use crate::domain;
@@ -121,6 +123,92 @@ impl UserRepository for SeaOrmUserRepo {
                 .await
                 .map_err(sea_err)?;
             Ok(())
+        })
+    }
+
+    fn delete_if_unverified(&self, id: Uuid) -> RepoFuture<'_, bool> {
+        Box::pin(async move {
+            let result = users::Entity::delete_many()
+                .filter(users::Column::Id.eq(id.to_string()))
+                .filter(users::Column::EmailVerified.eq(false))
+                .exec(&self.db)
+                .await
+                .map_err(sea_err)?;
+            Ok(result.rows_affected > 0)
+        })
+    }
+
+    fn mark_verified_if_unverified(
+        &self,
+        id: Uuid,
+        clear_display_name: bool,
+    ) -> RepoFuture<'_, bool> {
+        Box::pin(async move {
+            let now = chrono::Utc::now().fixed_offset();
+            let mut query = users::Entity::update_many()
+                .col_expr(users::Column::EmailVerified, Expr::value(true))
+                .col_expr(users::Column::UpdatedAt, Expr::value(now))
+                .filter(users::Column::Id.eq(id.to_string()))
+                .filter(users::Column::EmailVerified.eq(false));
+            if clear_display_name {
+                query = query.col_expr(
+                    users::Column::DisplayName,
+                    Expr::value(Option::<String>::None),
+                );
+            }
+            let result = query.exec(&self.db).await.map_err(sea_err)?;
+            Ok(result.rows_affected > 0)
+        })
+    }
+
+    #[cfg(feature = "email-password")]
+    fn mark_verified_and_replace_password_if_unverified<'a>(
+        &'a self,
+        id: Uuid,
+        clear_display_name: bool,
+        replacement_password_hash: Option<String>,
+        _passwords: &'a dyn crate::repo::PasswordRepository,
+    ) -> RepoFuture<'a, bool> {
+        Box::pin(async move {
+            use sea_orm::TransactionTrait;
+
+            let now = chrono::Utc::now().fixed_offset();
+            let id_str = id.to_string();
+            let txn = self.db.begin().await.map_err(sea_err)?;
+            let mut query = users::Entity::update_many()
+                .col_expr(users::Column::EmailVerified, Expr::value(true))
+                .col_expr(users::Column::UpdatedAt, Expr::value(now))
+                .filter(users::Column::Id.eq(&id_str))
+                .filter(users::Column::EmailVerified.eq(false));
+            if clear_display_name {
+                query = query.col_expr(
+                    users::Column::DisplayName,
+                    Expr::value(Option::<String>::None),
+                );
+            }
+            let result = match query.exec(&txn).await {
+                Ok(result) => result,
+                Err(e) => {
+                    let _ = txn.rollback().await;
+                    return Err(sea_err(e));
+                }
+            };
+            if result.rows_affected == 0 {
+                txn.rollback().await.map_err(sea_err)?;
+                return Ok(false);
+            }
+            if let Some(password_hash) = replacement_password_hash
+                && let Err(e) = passwords::Entity::update_many()
+                    .col_expr(passwords::Column::PasswordHash, Expr::value(password_hash))
+                    .filter(passwords::Column::UserId.eq(&id_str))
+                    .exec(&txn)
+                    .await
+            {
+                let _ = txn.rollback().await;
+                return Err(sea_err(e));
+            }
+            txn.commit().await.map_err(sea_err)?;
+            Ok(true)
         })
     }
 

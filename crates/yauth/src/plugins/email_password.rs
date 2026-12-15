@@ -286,6 +286,7 @@ async fn register(
     check_recipient_mail_budget(&state, &email).await?;
 
     // Check if user exists
+    let mut precomputed_hash: Option<String> = None;
     {
         let existing = state.repos.users.find_by_email(&email).await.map_err(|e| {
             crate::otel::record_error("db_error", &e);
@@ -300,93 +301,68 @@ async fn register(
                 #[cfg(not(feature = "telemetry"))]
                 vec![],
             );
-            // Security audit AUTH-1 (account pre-hijacking): if the existing
+            // Security audit AUTH-01 (account pre-hijacking): if the existing
             // row has never verified ownership of this email, an attacker may
-            // have squatted the address with a password they chose. Hash the
-            // new registrant's password, re-fetch the user to close the
-            // TOCTOU window against concurrent verification, delete all prior
-            // verification tokens BEFORE upserting the replacement password
-            // (and display name), and then mail a fresh link — so a squatter's
-            // password can never survive the real owner's signup + verify, and
-            // a concurrently verified user's credentials are never overwritten.
-            let mut target = existing;
-            if !target.email_verified {
+            // have squatted the address with their own password, display name,
+            // verification token, or lockout state. Hash the new registrant's
+            // password first, then atomically delete the row ONLY if it is
+            // still unverified (cascading all squatter state) and fall through
+            // to create a brand-new user with a fresh UUID. If a concurrent
+            // verification won the race, `delete_if_unverified` returns `false`
+            // and the verified account is left untouched.
+            if !existing.email_verified {
                 let password_hash = password::hash_password(&pwd).await.map_err(|e| {
                     crate::otel::record_error("password_hash_error", &e);
                     api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
                 })?;
 
-                let Some(current) = state.repos.users.find_by_id(target.id).await.map_err(|e| {
-                    crate::otel::record_error("db_error", &e);
-                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-                })?
-                else {
-                    return Ok(enumeration_safe_register_ok());
-                };
-                target = current;
+                let deleted = state
+                    .repos
+                    .users
+                    .delete_if_unverified(existing.id)
+                    .await
+                    .map_err(|e| {
+                        crate::otel::record_error("delete_unverified_user_failed", &e);
+                        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                    })?;
 
-                if !target.email_verified {
-                    state
-                        .repos
-                        .email_verifications
-                        .delete_all_for_user(target.id)
-                        .await
-                        .map_err(|e| {
-                            crate::otel::record_error(
-                                "email_verifications_delete_unverified_failed",
-                                &e,
-                            );
-                            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-                        })?;
-
-                    let new_password = crate::domain::NewPassword {
-                        user_id: target.id,
-                        password_hash,
-                    };
-                    state
-                        .repos
-                        .passwords
-                        .upsert(new_password)
-                        .await
-                        .map_err(|e| {
-                            crate::otel::record_error("password_replace_unverified_failed", &e);
-                            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-                        })?;
-
-                    let changeset = crate::domain::UpdateUser {
-                        display_name: Some(input.display_name.as_ref().map(|n| input::sanitize(n))),
-                        updated_at: Some(chrono::Utc::now().naive_utc()),
-                        ..Default::default()
-                    };
-                    if let Err(e) = state.repos.users.update(target.id, changeset).await {
-                        crate::otel::record_error("user_update_unverified_failed", &e);
+                if deleted {
+                    precomputed_hash = Some(password_hash);
+                } else {
+                    if let Some(current) =
+                        state
+                            .repos
+                            .users
+                            .find_by_id(existing.id)
+                            .await
+                            .map_err(|e| {
+                                crate::otel::record_error("db_error", &e);
+                                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                            })?
+                    {
+                        notify_existing_account(&state, &current).await;
                     }
+                    return Ok(enumeration_safe_register_ok());
                 }
+            } else {
+                // The response must stay a generic 200 — identical shape to
+                // "check your inbox" — so callers cannot distinguish registered
+                // vs unregistered emails (OWASP A07). Mail the verified owner
+                // an "already registered" notice carrying a fresh password-reset
+                // link (best-effort).
+                notify_existing_account(&state, &existing).await;
+                return Ok(enumeration_safe_register_ok());
             }
-            // The response must stay a generic 200 — identical shape to
-            // "check your inbox" — so callers cannot distinguish registered
-            // vs unregistered emails (OWASP A07). But silence towards the
-            // MAILBOX is not required for that, and it strands the account
-            // owner (they were promised an email and get nothing). So mail
-            // the address, best-effort — errors are recorded and the generic
-            // 200 still goes out:
-            // * unverified account → re-mint and re-send the verification
-            //   link (the common double-signup case), bound to the replaced
-            //   credentials above;
-            // * verified account → "you already have an account", carrying a
-            //   fresh password-reset link (a forgotten password is the usual
-            //   reason for re-registering). Both mints are already reachable
-            //   unauthenticated via /resend-verification and /forgot-password,
-            //   so this adds no new capability.
-            notify_existing_account(&state, &target).await;
-            return Ok(enumeration_safe_register_ok());
         }
     }
 
-    let password_hash = password::hash_password(&pwd).await.map_err(|e| {
-        crate::otel::record_error("password_hash_error", &e);
-        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-    })?;
+    let password_hash = match precomputed_hash {
+        Some(hash) => hash,
+        None => password::hash_password(&pwd).await.map_err(|e| {
+            crate::otel::record_error("password_hash_error", &e);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        })?,
+    };
 
     let user_id = Uuid::now_v7();
 
@@ -859,9 +835,15 @@ async fn verify_email(
         .users
         .update(verification.user_id, changeset)
         .await
-        .map_err(|e| {
-            crate::otel::record_error("user_update_failed", &e);
-            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        .map_err(|e| match e {
+            crate::repo::RepoError::NotFound => api_err(
+                StatusCode::BAD_REQUEST,
+                "Invalid or expired verification link",
+            ),
+            other => {
+                crate::otel::record_error("user_update_failed", &other);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            }
         })?;
 
     let _ = state
@@ -1151,21 +1133,52 @@ async fn reset_password(
             api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
         })?;
 
-    // Mark email verified and update timestamp
-    let changeset = crate::domain::UpdateUser {
-        email_verified: Some(true),
-        updated_at: Some(chrono::Utc::now().naive_utc()),
-        ..Default::default()
-    };
-    state
+    // Security audit AUTH-01: if this password reset is verifying a previously
+    // unverified account, atomically flip `email_verified = true`, clear any
+    // squatter-chosen `display_name`, and purge pending verification tokens so
+    // no pre-verification state survives. Already-verified accounts keep their
+    // display name and only bump `updated_at`.
+    let was_unverified = state
         .repos
         .users
-        .update(reset.user_id, changeset)
+        .mark_verified_if_unverified(reset.user_id, true)
         .await
         .map_err(|e| {
-            crate::otel::record_error("user_update_failed", &e);
+            crate::otel::record_error("user_mark_verified_failed", &e);
             api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
         })?;
+
+    if was_unverified {
+        state
+            .repos
+            .email_verifications
+            .delete_all_for_user(reset.user_id)
+            .await
+            .map_err(|e| {
+                crate::otel::record_error("reset_verifications_delete_failed", &e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            })?;
+    } else {
+        let changeset = crate::domain::UpdateUser {
+            email_verified: Some(true),
+            updated_at: Some(chrono::Utc::now().naive_utc()),
+            ..Default::default()
+        };
+        state
+            .repos
+            .users
+            .update(reset.user_id, changeset)
+            .await
+            .map_err(|e| match e {
+                crate::repo::RepoError::NotFound => {
+                    api_err(StatusCode::BAD_REQUEST, "Invalid or expired reset link")
+                }
+                other => {
+                    crate::otel::record_error("user_update_failed", &other);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                }
+            })?;
+    }
 
     // Mark reset token as used — we need to update the reset record.
     // The repo trait doesn't have a mark_used method, so we use the DB for now.

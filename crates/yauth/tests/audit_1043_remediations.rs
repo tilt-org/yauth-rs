@@ -55,7 +55,8 @@ use yauth::config::{
     OAuthProviderConfig, PasskeyConfig, YAuthConfig,
 };
 use yauth::domain::{
-    NewEmailVerification, NewMagicLink, NewOauthState, NewUser, NewWebauthnCredential,
+    NewAccountLock, NewEmailVerification, NewMagicLink, NewOauthState, NewPasswordReset, NewUser,
+    NewWebauthnCredential, UpdateUser,
 };
 use yauth::prelude::*;
 
@@ -238,8 +239,9 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
     .await;
     assert_eq!(status, StatusCode::CREATED);
 
-    // Seed a known verification token representing the first email link.
-    let user = state
+    // Seed a known verification token and a squatter-created lockout row on
+    // the first unverified account.
+    let squatter = state
         .repos
         .users
         .find_by_email(email)
@@ -252,16 +254,34 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
         .email_verifications
         .create(NewEmailVerification {
             id: Uuid::now_v7(),
-            user_id: user.id,
+            user_id: squatter.id,
             token_hash: hash_token(first_token),
             expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).naive_utc(),
             created_at: chrono::Utc::now().naive_utc(),
         })
         .await
         .unwrap();
+    let now = chrono::Utc::now().naive_utc();
+    state
+        .repos
+        .account_locks
+        .create(NewAccountLock {
+            id: Uuid::now_v7(),
+            user_id: squatter.id,
+            failed_count: 5,
+            locked_until: Some(now + chrono::Duration::minutes(15)),
+            lock_count: 1,
+            locked_reason: Some("squatter lockout".to_string()),
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
 
-    // 2. Real owner later signs up with their own password.
-    let (status, _, _) = send_raw(
+    // 2. Real owner later signs up with their own password: the unverified
+    // squatter row is atomically deleted (cascading tokens, password, and
+    // lockout state) and recreated with a brand-new user ID + 201 CREATED.
+    let (status, _, reg_body) = send_raw(
         &app,
         "POST",
         "/auth/register",
@@ -269,7 +289,53 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
         Some(json!({ "email": email, "password": owner_pw, "display_name": "RealOwner" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "recreated unverified register: {reg_body}"
+    );
+
+    let owner_user = state
+        .repos
+        .users
+        .find_by_email(email)
+        .await
+        .unwrap()
+        .expect("recreated user present");
+    assert_ne!(
+        owner_user.id, squatter.id,
+        "duplicate unverified registration must create a fresh user ID"
+    );
+    assert!(
+        state
+            .repos
+            .users
+            .find_by_id(squatter.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "squatter user row must be deleted"
+    );
+    assert!(
+        state
+            .repos
+            .account_locks
+            .find_by_user_id(squatter.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "squatter account lock must cascade away"
+    );
+    assert!(
+        state
+            .repos
+            .account_locks
+            .find_by_user_id(owner_user.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "recreated user must start with no lockout row"
+    );
 
     // Prior verification token from the squatter's signup must be invalidated.
     let (status, _, _) = send_raw(
@@ -289,7 +355,7 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
         .email_verifications
         .create(NewEmailVerification {
             id: Uuid::now_v7(),
-            user_id: user.id,
+            user_id: owner_user.id,
             token_hash: hash_token(second_token),
             expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).naive_utc(),
             created_at: chrono::Utc::now().naive_utc(),
@@ -306,11 +372,11 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    // Display name updated to the owner's, not the squatter's.
+    // Display name belongs to the owner, not the squatter.
     let verified_user = state
         .repos
         .users
-        .find_by_id(user.id)
+        .find_by_id(owner_user.id)
         .await
         .unwrap()
         .unwrap();
@@ -341,8 +407,8 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
     .await;
     assert_eq!(status, StatusCode::OK, "owner password must log in");
 
-    // 4. Once verified, a subsequent duplicate registration must NOT overwrite
-    // the verified user's password or display_name.
+    // 4. Once verified, a subsequent duplicate registration must NOT delete or
+    // overwrite the verified user's ID, password, or display_name.
     let (status, _, _) = send_raw(
         &app,
         "POST",
@@ -358,10 +424,11 @@ async fn auth1_duplicate_unverified_register_replaces_squatter_password() {
     let still_owner = state
         .repos
         .users
-        .find_by_id(user.id)
+        .find_by_id(owner_user.id)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(still_owner.id, owner_user.id);
     assert_eq!(still_owner.display_name.as_deref(), Some("RealOwner"));
 
     let (status, _, _) = send_raw(
@@ -391,16 +458,41 @@ async fn auth1_magic_link_verify_invalidates_pre_verification_password() {
     let email = "ml-victim@example.com";
     let attacker_pw = "Attacker-Password-1!";
 
-    // Squatter pre-registers the unverified account.
+    // Squatter pre-registers the unverified account with a squatter display_name.
     let (status, _, _) = send_raw(
         &app,
         "POST",
         "/auth/register",
         &[],
-        Some(json!({ "email": email, "password": attacker_pw })),
+        Some(json!({
+            "email": email,
+            "password": attacker_pw,
+            "display_name": "SquatterHandle"
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+
+    let squatter = state
+        .repos
+        .users
+        .find_by_email(email)
+        .await
+        .unwrap()
+        .expect("unverified user created");
+    let stale_ver_token = "squatter-ml-verify-token";
+    state
+        .repos
+        .email_verifications
+        .create(NewEmailVerification {
+            id: Uuid::now_v7(),
+            user_id: squatter.id,
+            token_hash: hash_token(stale_ver_token),
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
 
     // Owner signs in via magic link (verifying inbox ownership).
     let ml_token = "owner-magic-link-token";
@@ -417,7 +509,7 @@ async fn auth1_magic_link_verify_invalidates_pre_verification_password() {
         .await
         .unwrap();
 
-    let (status, _, _) = send_raw(
+    let (status, _, body) = send_raw(
         &app,
         "POST",
         "/auth/magic-link/verify",
@@ -425,7 +517,35 @@ async fn auth1_magic_link_verify_invalidates_pre_verification_password() {
         Some(json!({ "token": ml_token })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "magic-link verify: {body}");
+    assert!(
+        body["display_name"].is_null(),
+        "magic-link verify on unverified account must clear squatter display_name in response: {body}"
+    );
+
+    let after = state
+        .repos
+        .users
+        .find_by_id(squatter.id)
+        .await
+        .unwrap()
+        .expect("user exists");
+    assert!(after.email_verified);
+    assert_eq!(
+        after.display_name, None,
+        "magic-link verify on unverified account must clear squatter display_name in DB"
+    );
+
+    // Pre-existing email verification token must be dead.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/verify-email",
+        &[],
+        Some(json!({ "token": stale_ver_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // Attacker's pre-planted password must be dead now.
     let (status, _, _) = send_raw(
@@ -441,6 +561,371 @@ async fn auth1_magic_link_verify_invalidates_pre_verification_password() {
         StatusCode::UNAUTHORIZED,
         "squatter's pre-verification password must not work after magic-link verify"
     );
+
+    // Once verified, a subsequent magic-link verify preserves the verified
+    // user's display_name.
+    state
+        .repos
+        .users
+        .update(
+            squatter.id,
+            UpdateUser {
+                display_name: Some(Some("VerifiedOwner".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let ml_token_2 = "owner-magic-link-token-2";
+    state
+        .repos
+        .magic_links
+        .create(NewMagicLink {
+            id: Uuid::now_v7(),
+            email: email.to_string(),
+            token_hash: hash_token(ml_token_2),
+            expires_at: (chrono::Utc::now() + chrono::Duration::minutes(5)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
+    let (status, _, body) = send_raw(
+        &app,
+        "POST",
+        "/auth/magic-link/verify",
+        &[],
+        Some(json!({ "token": ml_token_2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second magic-link verify: {body}");
+    assert_eq!(body["display_name"], "VerifiedOwner");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth1_reset_password_on_unverified_user_clears_display_name_and_verifications() {
+    let (app, state) = build_app(true, vec![], true).await;
+    let email = "reset-victim@example.com";
+    let attacker_pw = "Attacker-Password-1!";
+    let owner_pw = "Owner-Reset-Password-2@";
+
+    // Squatter pre-registers the unverified account with a squatter display_name.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/register",
+        &[],
+        Some(json!({
+            "email": email,
+            "password": attacker_pw,
+            "display_name": "SquatterResetName"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let user = state
+        .repos
+        .users
+        .find_by_email(email)
+        .await
+        .unwrap()
+        .expect("unverified user created");
+    let stale_ver_token = "squatter-reset-verify-token";
+    state
+        .repos
+        .email_verifications
+        .create(NewEmailVerification {
+            id: Uuid::now_v7(),
+            user_id: user.id,
+            token_hash: hash_token(stale_ver_token),
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
+
+    // Owner requests / completes password reset.
+    let reset_token = "owner-reset-token-unverified";
+    state
+        .repos
+        .password_resets
+        .create(NewPasswordReset {
+            id: Uuid::now_v7(),
+            user_id: user.id,
+            token_hash: hash_token(reset_token),
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
+
+    let (status, _, body) = send_raw(
+        &app,
+        "POST",
+        "/auth/reset-password",
+        &[],
+        Some(json!({ "token": reset_token, "password": owner_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reset-password: {body}");
+
+    let after = state
+        .repos
+        .users
+        .find_by_id(user.id)
+        .await
+        .unwrap()
+        .expect("user exists");
+    assert!(after.email_verified);
+    assert_eq!(
+        after.display_name, None,
+        "reset-password verifying an unverified account must clear squatter display_name"
+    );
+
+    // Pre-existing email verification token must be invalidated.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/verify-email",
+        &[],
+        Some(json!({ "token": stale_ver_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Squatter password fails; owner reset password succeeds.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/login",
+        &[],
+        Some(json!({ "email": email, "password": attacker_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/login",
+        &[],
+        Some(json!({ "email": email, "password": owner_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // For an already-verified account, password reset preserves display_name.
+    state
+        .repos
+        .users
+        .update(
+            user.id,
+            UpdateUser {
+                display_name: Some(Some("LegitDisplayName".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let reset_token_2 = "owner-reset-token-verified";
+    state
+        .repos
+        .password_resets
+        .create(NewPasswordReset {
+            id: Uuid::now_v7(),
+            user_id: user.id,
+            token_hash: hash_token(reset_token_2),
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
+    let (status, _, body) = send_raw(
+        &app,
+        "POST",
+        "/auth/reset-password",
+        &[],
+        Some(json!({ "token": reset_token_2, "password": "Owner-Reset-Password-3#" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "second reset-password: {body}");
+    let after_second = state
+        .repos
+        .users
+        .find_by_id(user.id)
+        .await
+        .unwrap()
+        .expect("user exists");
+    assert_eq!(
+        after_second.display_name.as_deref(),
+        Some("LegitDisplayName"),
+        "reset-password on an already-verified account must preserve display_name"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth1_verify_email_maps_missing_user_to_400() {
+    let (app, state) = build_app(true, vec![], true).await;
+
+    // Simulate a verification token whose unverified user row was concurrently
+    // deleted by `delete_if_unverified` between token read and user update.
+    let orphan_token = "orphan-verify-token-missing-user";
+    state
+        .repos
+        .email_verifications
+        .create(NewEmailVerification {
+            id: Uuid::now_v7(),
+            user_id: Uuid::now_v7(),
+            token_hash: hash_token(orphan_token),
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
+
+    let (status, _, body) = send_raw(
+        &app,
+        "POST",
+        "/auth/verify-email",
+        &[],
+        Some(json!({ "token": orphan_token })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "missing user during verify-email must return 400 instead of 500: {body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth1_duplicate_unverified_register_mixed_case_cascades_resets_and_clears_omitted_display_name()
+ {
+    let (app, state) = build_app(true, vec![], true).await;
+    let squatter_email = "MixedCase-Squat@Example.COM";
+    let owner_email = "mixedcase-squat@example.com";
+    let attacker_pw = "Attacker-Password-1!";
+    let owner_pw = "Owner-Password-2@";
+
+    // 1. Squatter pre-registers with mixed-case email and a chosen display_name,
+    //    plus a pending password-reset token on the squatter user row.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/register",
+        &[],
+        Some(json!({
+            "email": squatter_email,
+            "password": attacker_pw,
+            "display_name": "SquatterMixedCase"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let squatter = state
+        .repos
+        .users
+        .find_by_email(owner_email)
+        .await
+        .unwrap()
+        .expect("squatter row exists");
+    let squatter_reset = "squatter-stale-reset-token";
+    state
+        .repos
+        .password_resets
+        .create(NewPasswordReset {
+            id: Uuid::now_v7(),
+            user_id: squatter.id,
+            token_hash: hash_token(squatter_reset),
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(1)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
+
+    // 2. Real owner registers with lowercase email and NO display_name.
+    let (status, _, body) = send_raw(
+        &app,
+        "POST",
+        "/auth/register",
+        &[],
+        Some(json!({ "email": owner_email, "password": owner_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "recreated register: {body}");
+
+    let owner = state
+        .repos
+        .users
+        .find_by_email(owner_email)
+        .await
+        .unwrap()
+        .expect("recreated user exists");
+    assert_ne!(owner.id, squatter.id);
+    assert_eq!(
+        owner.display_name, None,
+        "omitting display_name on duplicate unverified signup must not inherit squatter display_name"
+    );
+
+    // Squatter's password-reset token must have cascaded away.
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/reset-password",
+        &[],
+        Some(json!({ "token": squatter_reset, "password": "Another-Password-3#" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "squatter password reset token must be invalidated by delete_if_unverified"
+    );
+
+    // Verify owner and confirm only owner password works.
+    let ver_token = "owner-mixed-case-verify";
+    state
+        .repos
+        .email_verifications
+        .create(NewEmailVerification {
+            id: Uuid::now_v7(),
+            user_id: owner.id,
+            token_hash: hash_token(ver_token),
+            expires_at: (chrono::Utc::now() + chrono::Duration::hours(24)).naive_utc(),
+            created_at: chrono::Utc::now().naive_utc(),
+        })
+        .await
+        .unwrap();
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/verify-email",
+        &[],
+        Some(json!({ "token": ver_token })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/login",
+        &[],
+        Some(json!({ "email": owner_email, "password": attacker_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = send_raw(
+        &app,
+        "POST",
+        "/auth/login",
+        &[],
+        Some(json!({ "email": owner_email, "password": owner_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------
