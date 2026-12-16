@@ -1180,6 +1180,41 @@ async fn reset_password(
             })?;
     }
 
+    // No caller session to keep: the reset flow proves ownership with an emailed
+    // token, not a cookie, so every session goes (review finding 44). Running
+    // the sweep before passkey deletion closes the window where a stolen
+    // session could finish registering a passkey right after passkeys are
+    // cleared.
+    session::delete_sessions_except(&state, reset.user_id, None).await;
+
+    // Security audit AUTH-03: password reset is the owner's email-backed
+    // recovery step, so every enrolled passkey and any pending passkey
+    // registration challenge must be removed BEFORE consuming the reset token —
+    // failing closed on DB error so the owner can retry with the still-live
+    // token rather than leaving a rogue passkey behind.
+    #[cfg(feature = "passkey")]
+    {
+        state
+            .repos
+            .passkeys
+            .delete_all_for_user(reset.user_id)
+            .await
+            .map_err(|e| {
+                crate::otel::record_error("reset_passkeys_delete_failed", &e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            })?;
+        let passkey_reg_key = format!("passkey_reg:{}", reset.user_id);
+        state
+            .repos
+            .challenges
+            .delete_challenge(&passkey_reg_key)
+            .await
+            .map_err(|e| {
+                crate::otel::record_error("reset_passkey_challenge_delete_failed", &e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            })?;
+    }
+
     // Mark reset token as used — we need to update the reset record.
     // The repo trait doesn't have a mark_used method, so we use the DB for now.
     // This is handled by the fact that find_by_token_hash filters by used_at IS NULL.
@@ -1189,10 +1224,6 @@ async fn reset_password(
         .password_resets
         .delete_unused_for_user(reset.user_id)
         .await;
-
-    // No caller session to keep: the reset flow proves ownership with an emailed
-    // token, not a cookie, so every session goes (review finding 44).
-    session::delete_sessions_except(&state, reset.user_id, None).await;
 
     // Same event, same payload, same position in the sequence as
     // `change_password` below: the hash is stored and the sessions are gone
@@ -1335,6 +1366,22 @@ async fn change_password(
             .map(|cookie| cookie.value()),
     )
     .await;
+
+    // Security audit AUTH-03: clear any in-flight passkey registration
+    // challenge started before the password change while keeping already-
+    // registered passkeys intact for routine password rotation.
+    #[cfg(feature = "passkey")]
+    {
+        let passkey_reg_key = format!("passkey_reg:{}", user.id);
+        if let Err(e) = state
+            .repos
+            .challenges
+            .delete_challenge(&passkey_reg_key)
+            .await
+        {
+            crate::otel::record_error("change_password_passkey_challenge_delete_failed", &e);
+        }
+    }
 
     state.emit_event(&AuthEvent::PasswordChanged { user_id: user.id });
 

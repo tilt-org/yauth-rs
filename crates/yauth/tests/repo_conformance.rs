@@ -800,6 +800,94 @@ fn passkey_create_find_delete() {
     });
 }
 
+#[cfg(feature = "passkey")]
+#[test]
+fn passkey_delete_all_for_user() {
+    shared_runtime().block_on(async {
+        for (name, repos) in test_backends().await {
+            let _span = helpers::otel::TestSpan::new("passkey_delete_all_for_user", name);
+            let uid_a = create_test_user(&repos, &unique("pk_del_all_a")).await;
+            let uid_b = create_test_user(&repos, &unique("pk_del_all_b")).await;
+
+            for label in ["key-1", "key-2"] {
+                repos
+                    .passkeys
+                    .create(domain::NewWebauthnCredential {
+                        id: Uuid::now_v7(),
+                        user_id: uid_a,
+                        name: label.into(),
+                        aaguid: None,
+                        device_name: None,
+                        credential: json!({"type": "public-key", "label": label}),
+                        created_at: now(),
+                    })
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: create passkey for user A: {e}"));
+            }
+            let b_cred_id = Uuid::now_v7();
+            repos
+                .passkeys
+                .create(domain::NewWebauthnCredential {
+                    id: b_cred_id,
+                    user_id: uid_b,
+                    name: "b-key".into(),
+                    aaguid: None,
+                    device_name: None,
+                    credential: json!({"type": "public-key", "label": "b-key"}),
+                    created_at: now(),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{name}: create passkey for user B: {e}"));
+
+            assert_eq!(
+                repos
+                    .passkeys
+                    .find_by_user_id(uid_a)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: find user A before: {e}"))
+                    .len(),
+                2,
+                "{name}: user A should start with 2 credentials"
+            );
+
+            repos
+                .passkeys
+                .delete_all_for_user(uid_a)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: delete_all_for_user: {e}"));
+
+            let after_a = repos
+                .passkeys
+                .find_by_user_id(uid_a)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: find user A after: {e}"));
+            assert!(
+                after_a.is_empty(),
+                "{name}: user A should have 0 credentials after delete_all_for_user"
+            );
+
+            let after_b = repos
+                .passkeys
+                .find_by_user_id(uid_b)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: find user B after: {e}"));
+            assert_eq!(
+                after_b.len(),
+                1,
+                "{name}: user B credentials must be untouched"
+            );
+            assert_eq!(after_b[0].id, b_cred_id);
+
+            // Idempotent when the user already has zero credentials.
+            repos
+                .passkeys
+                .delete_all_for_user(uid_a)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: second delete_all_for_user: {e}"));
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // mfa: TotpRepository + BackupCodeRepository
 // ---------------------------------------------------------------------------
