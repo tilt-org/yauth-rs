@@ -125,6 +125,8 @@ pub struct YAuthBuilder {
     oauth_allow_email_linking: bool,
     #[cfg(feature = "oauth")]
     oauth_trusted_email_providers: std::collections::HashSet<String>,
+    #[cfg(feature = "oauth")]
+    oauth_require_verified_email: bool,
     #[cfg(feature = "bearer")]
     bearer_config: Option<config::BearerConfig>,
     #[cfg(feature = "magic-link")]
@@ -171,6 +173,8 @@ impl YAuthBuilder {
             oauth_allow_email_linking: true,
             #[cfg(feature = "oauth")]
             oauth_trusted_email_providers: std::collections::HashSet::new(),
+            #[cfg(feature = "oauth")]
+            oauth_require_verified_email: false,
             #[cfg(feature = "bearer")]
             bearer_config: None,
             #[cfg(feature = "magic-link")]
@@ -300,6 +304,20 @@ impl YAuthBuilder {
         S: Into<String>,
     {
         self.oauth_trusted_email_providers = providers.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Require a verified email address for all OAuth logins, including
+    /// brand-new user creation and returning-subject sign-ins (ADM-02).
+    /// Defaults to `false`.
+    ///
+    /// When `true`, an OAuth callback whose provider reports
+    /// `email_verified: false` — or omits `email_verified` on a provider not
+    /// listed in [`Self::with_oauth_trusted_email_providers`] — is rejected
+    /// with `403 Forbidden` before looking up or creating a user row.
+    #[cfg(feature = "oauth")]
+    pub fn with_oauth_require_verified_email(mut self, require: bool) -> Self {
+        self.oauth_require_verified_email = require;
         self
     }
 
@@ -527,6 +545,8 @@ impl YAuthBuilder {
             oauth_allow_email_linking: self.oauth_allow_email_linking,
             #[cfg(feature = "oauth")]
             oauth_trusted_email_providers: self.oauth_trusted_email_providers,
+            #[cfg(feature = "oauth")]
+            oauth_require_verified_email: self.oauth_require_verified_email,
             #[cfg(feature = "magic-link")]
             magic_link_config: self.magic_link_config.clone().unwrap_or_default(),
             #[cfg(feature = "oauth2-server")]

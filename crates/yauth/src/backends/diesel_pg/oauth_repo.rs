@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::models::*;
 use super::schema::*;
-use crate::backends::diesel_common::{diesel_err, get_conn};
+use crate::backends::diesel_common::{diesel_conflict, diesel_err, get_conn};
 use crate::domain;
 use crate::repo::{OauthAccountRepository, OauthStateRepository, RepoFuture, sealed};
 use crate::state::DbPool;
@@ -89,7 +89,7 @@ impl OauthAccountRepository for DieselOauthAccountRepo {
                 .values(&DieselNewOauthAccount::from_domain(input))
                 .execute(&mut conn)
                 .await
-                .map_err(diesel_err)?;
+                .map_err(diesel_conflict)?;
             Ok(())
         })
     }

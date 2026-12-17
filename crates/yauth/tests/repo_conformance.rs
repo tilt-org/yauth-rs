@@ -1146,6 +1146,77 @@ fn oauth_account_crud() {
 
 #[cfg(feature = "oauth")]
 #[test]
+fn oauth_account_uniqueness_conflicts() {
+    shared_runtime().block_on(async {
+        for (name, repos) in test_backends().await {
+            let _span = helpers::otel::TestSpan::new("oauth_account_uniqueness_conflicts", name);
+            let uid1 = create_test_user(&repos, &unique("oauth_uniq_1")).await;
+            let uid2 = create_test_user(&repos, &unique("oauth_uniq_2")).await;
+            let sub1 = format!("sub_{}", Uuid::now_v7());
+            let sub2 = format!("sub_{}", Uuid::now_v7());
+            let n = now();
+
+            repos
+                .oauth_accounts
+                .create(domain::NewOauthAccount {
+                    id: Uuid::now_v7(),
+                    user_id: uid1,
+                    provider: "okta".into(),
+                    provider_user_id: sub1.clone(),
+                    access_token_enc: None,
+                    refresh_token_enc: None,
+                    created_at: n,
+                    expires_at: None,
+                    updated_at: n,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{name}: initial create: {e}"));
+
+            // Second subject for the same (user_id, provider) must return Conflict.
+            let dup_user_provider = repos
+                .oauth_accounts
+                .create(domain::NewOauthAccount {
+                    id: Uuid::now_v7(),
+                    user_id: uid1,
+                    provider: "okta".into(),
+                    provider_user_id: sub2,
+                    access_token_enc: None,
+                    refresh_token_enc: None,
+                    created_at: n,
+                    expires_at: None,
+                    updated_at: n,
+                })
+                .await;
+            assert!(
+                matches!(dup_user_provider, Err(yauth::repo::RepoError::Conflict(_))),
+                "{name}: duplicate (user_id, provider) must return RepoError::Conflict, got {dup_user_provider:?}"
+            );
+
+            // Same (provider, provider_user_id) for a different user must return Conflict.
+            let dup_provider_sub = repos
+                .oauth_accounts
+                .create(domain::NewOauthAccount {
+                    id: Uuid::now_v7(),
+                    user_id: uid2,
+                    provider: "okta".into(),
+                    provider_user_id: sub1,
+                    access_token_enc: None,
+                    refresh_token_enc: None,
+                    created_at: n,
+                    expires_at: None,
+                    updated_at: n,
+                })
+                .await;
+            assert!(
+                matches!(dup_provider_sub, Err(yauth::repo::RepoError::Conflict(_))),
+                "{name}: duplicate (provider, provider_user_id) must return RepoError::Conflict, got {dup_provider_sub:?}"
+            );
+        }
+    });
+}
+
+#[cfg(feature = "oauth")]
+#[test]
 fn oauth_state_create_and_consume() {
     shared_runtime().block_on(async {
         for (name, repos) in test_backends().await {

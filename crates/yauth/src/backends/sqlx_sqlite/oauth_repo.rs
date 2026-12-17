@@ -3,7 +3,7 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::backends::sqlx_common::{
-    dt_to_str, opt_dt_to_str, opt_str_to_dt, sqlx_err, str_to_dt, str_to_uuid,
+    dt_to_str, opt_dt_to_str, opt_str_to_dt, sqlx_conflict, sqlx_err, str_to_dt, str_to_uuid,
 };
 use crate::domain;
 use crate::repo::{OauthAccountRepository, OauthStateRepository, RepoFuture, sealed};
@@ -139,7 +139,7 @@ impl OauthAccountRepository for SqlxSqliteOauthAccountRepo {
             )
             .execute(&self.pool)
             .await
-            .map_err(sqlx_err)?;
+            .map_err(sqlx_conflict)?;
             Ok(())
         })
     }

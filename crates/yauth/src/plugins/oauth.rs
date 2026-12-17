@@ -716,6 +716,23 @@ async fn handle_callback(
             ));
         }
 
+        let existing_user_link = state
+            .repos
+            .oauth_accounts
+            .find_by_user_and_provider(link_user_id, provider)
+            .await
+            .map_err(|e| {
+                crate::otel::record_error("db_error", &e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            })?;
+
+        if existing_user_link.is_some() {
+            return Err(api_err(
+                StatusCode::CONFLICT,
+                "This user already has a linked account for this provider",
+            ));
+        }
+
         let now = chrono::Utc::now().naive_utc();
         let new_account = crate::domain::NewOauthAccount {
             id: Uuid::now_v7(),
@@ -734,9 +751,15 @@ async fn handle_callback(
             .oauth_accounts
             .create(new_account)
             .await
-            .map_err(|e| {
-                crate::otel::record_error("oauth_account_link_failed", &e);
-                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            .map_err(|e| match e {
+                crate::repo::RepoError::Conflict(_) => api_err(
+                    StatusCode::CONFLICT,
+                    "This provider account is already linked",
+                ),
+                other => {
+                    crate::otel::record_error("oauth_account_link_failed", &other);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                }
             })?;
 
         let user = state
@@ -790,6 +813,10 @@ async fn handle_callback(
         .await;
     }
 
+    let provider_email_verified = userinfo.email_verified == Some(true)
+        || (userinfo.email_verified.is_none()
+            && state.oauth_trusted_email_providers.contains(provider));
+
     // 7. Look up existing OAuth account
     let existing_account = state
         .repos
@@ -811,21 +838,12 @@ async fn handle_callback(
     }
 
     let user_info = if let Some(account) = existing_account {
-        // Existing OAuth account — update tokens
-        state
-            .repos
-            .oauth_accounts
-            .update_tokens(
-                account.id,
-                Some(&access_token),
-                refresh_token.as_deref(),
-                expires_at.map(|dt| dt.naive_utc()),
-            )
-            .await
-            .map_err(|e| {
-                crate::otel::record_error("oauth_tokens_update_failed", &e);
-                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-            })?;
+        if state.oauth_require_verified_email && !provider_email_verified {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "A verified email address is required to sign in with this provider",
+            ));
+        }
 
         let user = state
             .repos
@@ -868,6 +886,30 @@ async fn handle_callback(
             return Err(api_err(StatusCode::FORBIDDEN, "Account is not active"));
         }
 
+        if state.oauth_require_verified_email && !user.email_verified {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "A verified email address is required to sign in with this provider",
+            ));
+        }
+
+        // Existing OAuth account — update tokens only after account/email
+        // checks succeed.
+        state
+            .repos
+            .oauth_accounts
+            .update_tokens(
+                account.id,
+                Some(&access_token),
+                refresh_token.as_deref(),
+                expires_at.map(|dt| dt.naive_utc()),
+            )
+            .await
+            .map_err(|e| {
+                crate::otel::record_error("oauth_tokens_update_failed", &e);
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            })?;
+
         CallbackUserInfo {
             id: user.id,
             email: user.email,
@@ -889,16 +931,22 @@ async fn handle_callback(
             api_err(StatusCode::BAD_REQUEST, "Email not provided by OAuth provider. Please ensure your account has a verified email.")
         })?;
         let email = email.trim().to_lowercase();
-        let provider_email_verified = userinfo.email_verified == Some(true)
-            || (userinfo.email_verified.is_none()
-                && state.oauth_trusted_email_providers.contains(provider));
+
+        if state.oauth_require_verified_email && !provider_email_verified {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "A verified email address is required to sign in with this provider",
+            ));
+        }
 
         let existing_user = state.repos.users.find_by_email(&email).await.map_err(|e| {
             crate::otel::record_error("db_error", &e);
             api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
         })?;
 
-        let (uid, display_name, email_verified, role) = if let Some(existing) = existing_user {
+        let (uid, display_name, email_verified, role, created_new_user) = if let Some(existing) =
+            existing_user
+        {
             // Security audit ADMIN-3: never let a mutable/unverified OIDC
             // email claim hijack an existing account or replace an already
             // bound subject for this provider.
@@ -940,6 +988,7 @@ async fn handle_callback(
                 existing.display_name,
                 existing.email_verified,
                 existing.role,
+                false,
             )
         } else {
             if !state.config.allow_signups {
@@ -972,15 +1021,27 @@ async fn handle_callback(
                 created_at: now,
                 updated_at: now,
             };
-            state.repos.users.create(new_user).await.map_err(|e| {
-                crate::otel::record_error("user_create_failed", &e);
-                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-            })?;
+            state
+                .repos
+                .users
+                .create(new_user)
+                .await
+                .map_err(|e| match e {
+                    crate::repo::RepoError::Conflict(_) => api_err(
+                        StatusCode::CONFLICT,
+                        "An account with this email already exists",
+                    ),
+                    other => {
+                        crate::otel::record_error("user_create_failed", &other);
+                        api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                    }
+                })?;
             (
                 user_id,
                 userinfo.name.clone(),
                 provider_email_verified,
                 "user".to_string(),
+                true,
             )
         };
 
@@ -997,15 +1058,21 @@ async fn handle_callback(
             updated_at: now,
         };
 
-        state
-            .repos
-            .oauth_accounts
-            .create(new_account)
-            .await
-            .map_err(|e| {
-                crate::otel::record_error("oauth_account_create_failed", &e);
-                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
-            })?;
+        if let Err(e) = state.repos.oauth_accounts.create(new_account).await {
+            if created_new_user {
+                let _ = state.repos.users.delete(uid).await;
+            }
+            return Err(match e {
+                crate::repo::RepoError::Conflict(_) => api_err(
+                    StatusCode::CONFLICT,
+                    "An account with this email is already linked to a different identity for this provider",
+                ),
+                other => {
+                    crate::otel::record_error("oauth_account_create_failed", &other);
+                    api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+                }
+            });
+        }
 
         crate::otel::add_event(
             "oauth_user_registered",

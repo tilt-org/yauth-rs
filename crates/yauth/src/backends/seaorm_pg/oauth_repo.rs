@@ -5,7 +5,7 @@ use sea_orm::{ActiveModelTrait, Set};
 use uuid::Uuid;
 
 use super::entities::{oauth_accounts, oauth_states};
-use super::sea_err;
+use super::{sea_conflict, sea_err};
 use crate::domain;
 use crate::repo::{OauthAccountRepository, OauthStateRepository, RepoFuture, sealed};
 
@@ -83,7 +83,7 @@ impl OauthAccountRepository for SeaOrmOauthAccountRepo {
                 expires_at: Set(super::opt_to_tz(input.expires_at)),
                 updated_at: Set(super::to_tz(input.updated_at)),
             };
-            model.insert(&self.db).await.map_err(sea_err)?;
+            model.insert(&self.db).await.map_err(sea_conflict)?;
             Ok(())
         })
     }
@@ -159,7 +159,7 @@ impl OauthStateRepository for SeaOrmOauthStateRepo {
                 expires_at: Set(super::to_tz(input.expires_at)),
                 created_at: Set(super::to_tz(input.created_at)),
             };
-            model.insert(&self.db).await.map_err(sea_err)?;
+            model.insert(&self.db).await.map_err(sea_conflict)?;
             Ok(())
         })
     }

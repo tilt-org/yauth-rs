@@ -69,12 +69,20 @@ impl OauthAccountRepository for InMemoryOauthAccountRepo {
     fn create(&self, input: domain::NewOauthAccount) -> RepoFuture<'_, ()> {
         Box::pin(async move {
             let mut map = self.accounts.write().unwrap();
-            // Enforce (provider, provider_user_id) uniqueness
+            // Enforce (provider, provider_user_id) and (user_id, provider) uniqueness
             if map.values().any(|a| {
                 a.provider == input.provider && a.provider_user_id == input.provider_user_id
             }) {
                 return Err(RepoError::Conflict(
                     "duplicate oauth account (provider, provider_user_id)".to_string(),
+                ));
+            }
+            if map
+                .values()
+                .any(|a| a.user_id == input.user_id && a.provider == input.provider)
+            {
+                return Err(RepoError::Conflict(
+                    "duplicate oauth account (user_id, provider)".to_string(),
                 ));
             }
 

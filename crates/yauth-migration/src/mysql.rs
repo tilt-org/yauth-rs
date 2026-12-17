@@ -118,6 +118,18 @@ fn generate_create_table(table: &TableDef) -> String {
         ));
     }
 
+    // Explicit table indexes (composite unique constraints, etc.).
+    for idx in &table.indices {
+        let kind = if idx.unique { "UNIQUE KEY" } else { "KEY" };
+        let cols = idx
+            .columns
+            .iter()
+            .map(|c| format!("`{c}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("    {kind} `{}` ({cols})", idx.name));
+    }
+
     // FK constraints (collected last so they appear at the end of the body).
     for col in &table.columns {
         if let Some(ref fk) = col.foreign_key {

@@ -2,7 +2,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::backends::sqlx_common::{naive_to_utc, opt_naive_to_utc, sqlx_err};
+use crate::backends::sqlx_common::{naive_to_utc, opt_naive_to_utc, sqlx_conflict, sqlx_err};
 use crate::domain;
 use crate::repo::{OauthAccountRepository, OauthStateRepository, RepoFuture, sealed};
 
@@ -132,7 +132,7 @@ impl OauthAccountRepository for SqlxPgOauthAccountRepo {
             )
             .execute(&self.pool)
             .await
-            .map_err(sqlx_err)?;
+            .map_err(sqlx_conflict)?;
             Ok(())
         })
     }
