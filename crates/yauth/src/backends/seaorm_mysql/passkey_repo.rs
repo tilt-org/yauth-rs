@@ -105,4 +105,15 @@ impl PasskeyRepository for SeaOrmPasskeyRepo {
             Ok(())
         })
     }
+
+    fn delete_all_for_user(&self, user_id: Uuid) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            passkeys::Entity::delete_many()
+                .filter(passkeys::Column::UserId.eq(user_id.to_string()))
+                .exec(&self.db)
+                .await
+                .map_err(sea_err)?;
+            Ok(())
+        })
+    }
 }

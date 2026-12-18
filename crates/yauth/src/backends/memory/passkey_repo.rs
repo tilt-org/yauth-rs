@@ -92,4 +92,12 @@ impl PasskeyRepository for InMemoryPasskeyRepo {
             Ok(())
         })
     }
+
+    fn delete_all_for_user(&self, user_id: Uuid) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let mut map = self.passkeys.write().unwrap();
+            map.retain(|_, p| p.user_id != user_id);
+            Ok(())
+        })
+    }
 }

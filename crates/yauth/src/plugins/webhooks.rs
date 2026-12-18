@@ -92,6 +92,9 @@ fn event_type_name(event: &AuthEvent) -> &'static str {
         AuthEvent::EmailVerified { .. } => "email.verified",
         AuthEvent::MfaEnabled { .. } => "mfa.enabled",
         AuthEvent::MfaDisabled { .. } => "mfa.disabled",
+        AuthEvent::PasskeyRegistered { .. } => "passkey.registered",
+        AuthEvent::PasskeyDeleted { .. } => "passkey.deleted",
+        AuthEvent::BackupCodesRegenerated { .. } => "mfa.backup_codes_regenerated",
         AuthEvent::MfaVerificationFailed { .. } => "mfa.verification_failed",
         AuthEvent::UserBanned { .. } => "user.banned",
         AuthEvent::UserUnbanned { .. } => "user.unbanned",
@@ -974,6 +977,25 @@ mod tests {
                     method: "totp".into(),
                 },
                 "mfa.disabled",
+            ),
+            (
+                AuthEvent::PasskeyRegistered {
+                    user_id: uid,
+                    passkey_id: sid,
+                    name: "YubiKey".into(),
+                },
+                "passkey.registered",
+            ),
+            (
+                AuthEvent::PasskeyDeleted {
+                    user_id: uid,
+                    passkey_id: sid,
+                },
+                "passkey.deleted",
+            ),
+            (
+                AuthEvent::BackupCodesRegenerated { user_id: uid },
+                "mfa.backup_codes_regenerated",
             ),
             (AuthEvent::UserBanned { user_id: uid }, "user.banned"),
             (AuthEvent::UserUnbanned { user_id: uid }, "user.unbanned"),

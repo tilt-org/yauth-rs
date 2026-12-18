@@ -960,6 +960,218 @@ async fn disable_totp(
     }))
 }
 
+/// Charge one failed MFA verification to the cross-challenge per-account
+/// failure budget (AUTH-3 / AUTH-03).
+///
+/// Shared between login `/mfa/verify` and step-up [`verify_user_totp`] so an
+/// attacker cannot multiply guesses by switching between login challenges and
+/// step-up endpoints. Returns `true` when this failure tripped the lockout
+/// threshold (`MAX_USER_MFA_FAILURES` within `USER_MFA_FAILURE_WINDOW_SECS`).
+async fn record_user_mfa_failure(state: &YAuthState, user_id: Uuid) -> bool {
+    let fails_key = mfa_user_fails_key(user_id);
+    let prev_user_fails = match state.repos.challenges.get_challenge(&fails_key).await {
+        Ok(Some(v)) => v
+            .get("count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        Ok(None) => 0,
+        Err(e) => {
+            crate::otel::record_error("mfa_user_fails_read_failed", &e);
+            0
+        }
+    };
+    let next_user_fails = prev_user_fails.saturating_add(1);
+    if next_user_fails >= MAX_USER_MFA_FAILURES {
+        let lock_key = mfa_user_lock_key(user_id);
+        let lock_val = serde_json::json!({
+            "locked": true,
+            "attempts": next_user_fails,
+        });
+        if let Err(e) = state
+            .repos
+            .challenges
+            .set_challenge(&lock_key, lock_val, USER_MFA_LOCKOUT_SECS)
+            .await
+        {
+            crate::otel::record_error("mfa_user_lock_store_failed", &e);
+        }
+        let _ = state.repos.challenges.delete_challenge(&fails_key).await;
+        tracing::warn!(
+            target: "yauth::mfa",
+            user_id = %user_id,
+            attempts = next_user_fails,
+            lockout_secs = USER_MFA_LOCKOUT_SECS,
+            "mfa_account_locked"
+        );
+        state
+            .write_audit_log(
+                Some(user_id),
+                "mfa_account_locked",
+                Some(serde_json::json!({
+                    "attempts": next_user_fails,
+                    "lockout_secs": USER_MFA_LOCKOUT_SECS,
+                })),
+                None,
+            )
+            .await;
+        return true;
+    }
+
+    let fails_val = serde_json::json!({ "count": next_user_fails });
+    let updated = if prev_user_fails > 0 {
+        matches!(
+            state
+                .repos
+                .challenges
+                .update_challenge_if_live(&fails_key, fails_val.clone())
+                .await,
+            Ok(true)
+        )
+    } else {
+        false
+    };
+    if !updated
+        && let Err(e) = state
+            .repos
+            .challenges
+            .set_challenge(&fails_key, fails_val, USER_MFA_FAILURE_WINDOW_SECS)
+            .await
+    {
+        crate::otel::record_error("mfa_user_fails_store_failed", &e);
+    }
+    false
+}
+
+/// Verify a live TOTP code for an already-authenticated user as a step-up
+/// check (security audit AUTH-03).
+///
+/// Enforces the exact same cryptographic and abuse-control invariants as login
+/// `/mfa/verify`, with two deliberate differences appropriate for step-up:
+///
+/// 1. **Live TOTP only — backup codes are NEVER accepted**, so a single leaked
+///    recovery code cannot be escalated into a fresh set of 10 recovery codes
+///    or a permanent MFA-free passkey.
+/// 2. **Fail-closed without a cipher (503)**, matching the other MFA write
+///    paths (`setup`, `confirm`, `regenerate`).
+///
+/// Shares the single-use replay marker (`mfa_totp_used:*`) and the cross-
+/// challenge per-user failure counter / lockout (`mfa_user_fails:*` /
+/// `mfa_user_lock:*`) with `/mfa/verify`.
+pub async fn verify_user_totp(
+    state: &YAuthState,
+    user_id: Uuid,
+    code: &str,
+) -> Result<(), ApiError> {
+    // 1. Cross-challenge per-account MFA lockout check.
+    let lock_key = mfa_user_lock_key(user_id);
+    if state
+        .repos
+        .challenges
+        .get_challenge(&lock_key)
+        .await
+        .map_err(|e| {
+            crate::otel::record_error("mfa_user_lock_lookup_failed", &e);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        })?
+        .is_some()
+    {
+        report_mfa_failure(state, Some(user_id), "account_mfa_locked");
+        return Err(api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many failed MFA attempts. Please try again later.",
+        ));
+    }
+
+    // 2. Fail closed with no secret cipher configured (B11).
+    let cipher = require_cipher(state)?;
+
+    // 3. Require a verified TOTP secret.
+    let totp_record = state
+        .repos
+        .totp
+        .find_by_user_id(user_id, Some(true))
+        .await
+        .map_err(|e| {
+            crate::otel::record_error("db_error", &e);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        })?
+        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "TOTP MFA is not enabled"))?;
+
+    let user = state
+        .repos
+        .users
+        .find_by_id(user_id)
+        .await
+        .map_err(|e| {
+            crate::otel::record_error("db_error", &e);
+            api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+        })?
+        .ok_or_else(|| api_err(StatusCode::INTERNAL_SERVER_ERROR, "User not found"))?;
+
+    // 4. Unseal the stored TOTP secret (never fall back to plaintext).
+    let secret_base32 = cipher
+        .open(user_id, &totp_record.encrypted_secret)
+        .map_err(|e| {
+            report_mfa_failure_cause(state, Some(user_id), "secret_unsealable", &e);
+            api_err(StatusCode::UNAUTHORIZED, "Invalid MFA code")
+        })?;
+
+    // 5. Claim the single-use replay marker atomically BEFORE checking the code.
+    let replay_key = totp_replay_key(user_id, code);
+    if !claim_totp_code(state, &replay_key).await? {
+        crate::otel::add_event(
+            "mfa_totp_code_replayed",
+            #[cfg(feature = "telemetry")]
+            vec![opentelemetry::KeyValue::new("user.id", user_id.to_string())],
+            #[cfg(not(feature = "telemetry"))]
+            vec![],
+        );
+        report_mfa_failure(state, Some(user_id), "totp_code_replayed");
+        // Replayed code is not charged against the guess budget (matches verify_mfa).
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid MFA code"));
+    }
+
+    // 6. Build TOTP and verify strictly against live TOTP (no backup codes).
+    let totp = match build_totp(&secret_base32, &state.mfa_config.issuer, &user.email) {
+        Ok(totp) => totp,
+        Err(e) => {
+            release_totp_code_claim(state, &replay_key).await;
+            return Err(e);
+        }
+    };
+
+    if !totp.check_current(code).unwrap_or(false) {
+        release_totp_code_claim(state, &replay_key).await;
+        crate::otel::add_event(
+            "mfa_verify_failed",
+            #[cfg(feature = "telemetry")]
+            vec![opentelemetry::KeyValue::new("user.id", user_id.to_string())],
+            #[cfg(not(feature = "telemetry"))]
+            vec![],
+        );
+        report_mfa_failure(state, Some(user_id), "code_invalid");
+        record_user_mfa_failure(state, user_id).await;
+        return Err(api_err(StatusCode::UNAUTHORIZED, "Invalid MFA code"));
+    }
+
+    // 7. Match: keep the replay marker burnt and clear cross-challenge failures.
+    let _ = state
+        .repos
+        .challenges
+        .delete_challenge(&mfa_user_fails_key(user_id))
+        .await;
+
+    crate::otel::add_event(
+        "mfa_step_up_verified",
+        #[cfg(feature = "telemetry")]
+        vec![opentelemetry::KeyValue::new("user.id", user_id.to_string())],
+        #[cfg(not(feature = "telemetry"))]
+        vec![],
+    );
+
+    Ok(())
+}
+
 /// Charge one failed guess to a pending challenge (finding S2b).
 ///
 /// Before this, a wrong code cost the attacker nothing: the 401 came back and
@@ -994,77 +1206,9 @@ async fn record_failed_attempt(
     // 1. Cross-challenge per-account failure budget (security audit AUTH-3).
     // Even if an attacker who knows the password spawns new pending challenges
     // via repeated /login calls, total failures across challenges are bounded.
-    let fails_key = mfa_user_fails_key(user_id);
-    let prev_user_fails = match state.repos.challenges.get_challenge(&fails_key).await {
-        Ok(Some(v)) => v
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0),
-        Ok(None) => 0,
-        Err(e) => {
-            crate::otel::record_error("mfa_user_fails_read_failed", &e);
-            0
-        }
-    };
-    let next_user_fails = prev_user_fails.saturating_add(1);
-    if next_user_fails >= MAX_USER_MFA_FAILURES {
-        let lock_key = mfa_user_lock_key(user_id);
-        let lock_val = serde_json::json!({
-            "locked": true,
-            "attempts": next_user_fails,
-        });
-        if let Err(e) = state
-            .repos
-            .challenges
-            .set_challenge(&lock_key, lock_val, USER_MFA_LOCKOUT_SECS)
-            .await
-        {
-            crate::otel::record_error("mfa_user_lock_store_failed", &e);
-        }
-        let _ = state.repos.challenges.delete_challenge(&fails_key).await;
+    if record_user_mfa_failure(state, user_id).await {
         let _ = state.repos.challenges.delete_challenge(key).await;
-        tracing::warn!(
-            target: "yauth::mfa",
-            user_id = %user_id,
-            attempts = next_user_fails,
-            lockout_secs = USER_MFA_LOCKOUT_SECS,
-            "mfa_account_locked"
-        );
-        state
-            .write_audit_log(
-                Some(user_id),
-                "mfa_account_locked",
-                Some(serde_json::json!({
-                    "attempts": next_user_fails,
-                    "lockout_secs": USER_MFA_LOCKOUT_SECS,
-                })),
-                None,
-            )
-            .await;
         return;
-    } else {
-        let fails_val = serde_json::json!({ "count": next_user_fails });
-        let updated = if prev_user_fails > 0 {
-            matches!(
-                state
-                    .repos
-                    .challenges
-                    .update_challenge_if_live(&fails_key, fails_val.clone())
-                    .await,
-                Ok(true)
-            )
-        } else {
-            false
-        };
-        if !updated
-            && let Err(e) = state
-                .repos
-                .challenges
-                .set_challenge(&fails_key, fails_val, USER_MFA_FAILURE_WINDOW_SECS)
-                .await
-        {
-            crate::otel::record_error("mfa_user_fails_store_failed", &e);
-        }
     }
 
     // 2. Per-challenge attempt counter (finding S2b).
@@ -1556,6 +1700,8 @@ async fn regenerate_backup_codes(
 
     // Store the fresh backup codes
     insert_backup_codes(&state, user.id, code_hashes).await?;
+
+    let _ = state.emit_event(&AuthEvent::BackupCodesRegenerated { user_id: user.id });
 
     crate::otel::add_event(
         "mfa_backup_codes_regenerated",

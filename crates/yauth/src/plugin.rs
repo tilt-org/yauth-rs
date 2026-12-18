@@ -40,6 +40,21 @@ pub enum AuthEvent {
         user_id: Uuid,
         method: String,
     },
+    /// A WebAuthn passkey credential was registered for the account (AUTH-03).
+    PasskeyRegistered {
+        user_id: Uuid,
+        passkey_id: Uuid,
+        name: String,
+    },
+    /// A WebAuthn passkey credential was deleted from the account (AUTH-03).
+    PasskeyDeleted {
+        user_id: Uuid,
+        passkey_id: Uuid,
+    },
+    /// The account's MFA recovery/backup codes were regenerated (AUTH-03).
+    BackupCodesRegenerated {
+        user_id: Uuid,
+    },
     /// A second-factor check was rejected: wrong code, a code replayed inside
     /// its validity window, an expired or attempt-exhausted challenge, or a
     /// stored secret the configured cipher could not open.
@@ -205,6 +220,18 @@ mod tests {
             AuthEvent::MfaDisabled {
                 user_id: Uuid::nil(),
                 method: "totp".into(),
+            },
+            AuthEvent::PasskeyRegistered {
+                user_id: Uuid::nil(),
+                passkey_id: Uuid::nil(),
+                name: "YubiKey".into(),
+            },
+            AuthEvent::PasskeyDeleted {
+                user_id: Uuid::nil(),
+                passkey_id: Uuid::nil(),
+            },
+            AuthEvent::BackupCodesRegenerated {
+                user_id: Uuid::nil(),
             },
             AuthEvent::MfaVerificationFailed {
                 user_id: Some(Uuid::nil()),

@@ -28,4 +28,21 @@ pub trait PasskeyRepository: sealed::Sealed + Send + Sync {
     }
 
     fn delete(&self, id: Uuid) -> RepoFuture<'_, ()>;
+
+    /// Delete all WebAuthn credentials belonging to `user_id` (security audit
+    /// AUTH-03).
+    ///
+    /// The default implementation lists and deletes each row individually so
+    /// backends that have not yet overridden it keep working; production
+    /// backends (`SeaOrmPasskeyRepo`, `InMemoryPasskeyRepo`) override this with
+    /// a single-statement / lock-held delete.
+    fn delete_all_for_user(&self, user_id: Uuid) -> RepoFuture<'_, ()> {
+        Box::pin(async move {
+            let creds = self.find_by_user_id(user_id).await?;
+            for cred in creds {
+                self.delete(cred.id).await?;
+            }
+            Ok(())
+        })
+    }
 }

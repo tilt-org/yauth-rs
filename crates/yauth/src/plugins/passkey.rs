@@ -5,17 +5,18 @@ use axum::{
     response::IntoResponse,
     routing::{delete, get, post},
 };
+use axum_extra::extract::cookie::CookieJar;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use webauthn_rs::Webauthn;
 use webauthn_rs::prelude::*;
 
 use crate::auth::client_ip::rate_limit_ip_key;
-use crate::auth::session;
+use crate::auth::{crypto, session};
 use crate::config::PasskeyConfig;
 use crate::error::{ApiError, api_err};
 use crate::middleware::AuthUser;
-use crate::plugin::{PluginContext, YAuthPlugin};
+use crate::plugin::{AuthEvent, PluginContext, YAuthPlugin};
 use crate::state::YAuthState;
 
 use std::sync::Arc;
@@ -79,8 +80,10 @@ impl YAuthPlugin for PasskeyPlugin {
                     "/passkeys/register/begin",
                     post({
                         let wn = webauthn.clone();
-                        move |state: State<YAuthState>, user: Extension<AuthUser>| {
-                            register_begin(state, user, wn)
+                        move |state: State<YAuthState>,
+                              user: Extension<AuthUser>,
+                              jar: CookieJar| {
+                            register_begin(state, user, jar, wn)
                         }
                     }),
                 )
@@ -90,8 +93,9 @@ impl YAuthPlugin for PasskeyPlugin {
                         let wn = webauthn.clone();
                         move |state: State<YAuthState>,
                               user: Extension<AuthUser>,
+                              jar: CookieJar,
                               body: Json<RegisterFinishRequest>| {
-                            register_finish(state, user, body, wn)
+                            register_finish(state, user, jar, body, wn)
                         }
                     }),
                 )
@@ -108,6 +112,7 @@ use crate::auth::session::session_set_cookie;
 async fn register_begin(
     State(state): State<YAuthState>,
     Extension(auth_user): Extension<AuthUser>,
+    jar: CookieJar,
     webauthn: Arc<Webauthn>,
 ) -> Result<impl IntoResponse, ApiError> {
     let user = state
@@ -160,11 +165,19 @@ async fn register_begin(
         api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
     })?;
 
+    let session_token_hash = jar
+        .get(&state.config.session_cookie_name)
+        .map(|c| crypto::hash_token(c.value()));
+    let challenge_payload = serde_json::json!({
+        "reg_state": reg_state_json,
+        "session_token_hash": session_token_hash,
+    });
+
     let challenge_key = format!("passkey_reg:{}", user.id);
     state
         .repos
         .challenges
-        .set_challenge(&challenge_key, reg_state_json, CHALLENGE_TTL_SECS)
+        .set_challenge(&challenge_key, challenge_payload, CHALLENGE_TTL_SECS)
         .await
         .map_err(|e| {
             crate::otel::record_error("passkey_challenge_repo_error", &e);
@@ -185,11 +198,12 @@ pub struct RegisterFinishRequest {
 async fn register_finish(
     State(state): State<YAuthState>,
     Extension(auth_user): Extension<AuthUser>,
+    jar: CookieJar,
     Json(input): Json<RegisterFinishRequest>,
     webauthn: Arc<Webauthn>,
 ) -> Result<impl IntoResponse, ApiError> {
     let challenge_key = format!("passkey_reg:{}", auth_user.id);
-    let reg_state_json = state
+    let stored = state
         .repos
         .challenges
         .get_challenge(&challenge_key)
@@ -199,6 +213,32 @@ async fn register_finish(
             api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
         })?
         .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "No pending registration"))?;
+
+    // Security audit AUTH-03: verify the caller holds the same session cookie
+    // that initiated registration BEFORE deleting the challenge so another
+    // session can neither hijack nor DoS the victim's pending ceremony.
+    let reg_state_json = stored
+        .get("reg_state")
+        .cloned()
+        .ok_or_else(|| api_err(StatusCode::BAD_REQUEST, "No pending registration"))?;
+    let stored_session_hash = match stored.get("session_token_hash") {
+        Some(serde_json::Value::String(s)) => Some(s.as_str()),
+        Some(serde_json::Value::Null) | None => None,
+        Some(_) => return Err(api_err(StatusCode::BAD_REQUEST, "No pending registration")),
+    };
+    let caller_session_hash = jar
+        .get(&state.config.session_cookie_name)
+        .map(|c| crypto::hash_token(c.value()));
+    let session_matches = match (stored_session_hash, caller_session_hash.as_deref()) {
+        (Some(expected), Some(actual)) => {
+            crypto::constant_time_eq(expected.as_bytes(), actual.as_bytes())
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    if !session_matches {
+        return Err(api_err(StatusCode::BAD_REQUEST, "No pending registration"));
+    }
 
     let _ = state
         .repos
@@ -224,9 +264,10 @@ async fn register_finish(
     })?;
 
     let passkey_name = input.name;
+    let passkey_id = Uuid::now_v7();
 
     let new_cred = crate::domain::NewWebauthnCredential {
-        id: Uuid::now_v7(),
+        id: passkey_id,
         user_id: auth_user.id,
         name: passkey_name.clone(),
         aaguid: None,
@@ -239,6 +280,12 @@ async fn register_finish(
         crate::otel::record_error("passkey_credential_save_failed", &e);
         api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
     })?;
+
+    let _ = state.emit_event(&AuthEvent::PasskeyRegistered {
+        user_id: auth_user.id,
+        passkey_id,
+        name: passkey_name.clone(),
+    });
 
     crate::otel::add_event(
         "passkey_registered",
@@ -529,9 +576,17 @@ async fn login_finish(
                 api_err(StatusCode::UNAUTHORIZED, "Authentication failed")
             })?;
 
-        let creds = match state.repos.passkeys.find_by_user_id(user_id).await {
-            Ok(creds) => creds,
-            Err(e) => {
+        // Security audit AUTH-03: `auth_state` caches the public keys snapshot
+        // from `login_begin` for up to 300s. Re-check the live credential store
+        // failing closed on DB error, and require the asserted `cred_id` to
+        // still exist so deleting a passkey (self-service, password reset, or
+        // admin MFA reset) immediately invalidates in-flight login challenges.
+        let creds = state
+            .repos
+            .passkeys
+            .find_by_user_id(user_id)
+            .await
+            .map_err(|e| {
                 crate::otel::record_error("passkey_credentials_lookup_failed", &e);
                 tracing::warn!(
                     target: "yauth::passkey",
@@ -539,9 +594,24 @@ async fn login_finish(
                     error = %e,
                     "passkey_credentials_lookup_failed"
                 );
-                Vec::new()
-            }
-        };
+                api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
+            })?;
+
+        let credential_still_exists = creds.iter().any(|row| {
+            serde_json::from_value::<Passkey>(row.credential.clone())
+                .map(|p| p.cred_id() == auth_result.cred_id())
+                .unwrap_or(false)
+        });
+        if !credential_still_exists {
+            crate::otel::add_event(
+                "passkey_credential_revoked_mid_login",
+                #[cfg(feature = "telemetry")]
+                vec![opentelemetry::KeyValue::new("user.id", user_id.to_string())],
+                #[cfg(not(feature = "telemetry"))]
+                vec![],
+            );
+            return Err(api_err(StatusCode::UNAUTHORIZED, "Authentication failed"));
+        }
 
         (user_id, auth_result, creds)
     };
@@ -719,6 +789,11 @@ async fn delete_passkey(
         crate::otel::record_error("passkey_delete_failed", &e);
         api_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal error")
     })?;
+
+    let _ = state.emit_event(&AuthEvent::PasskeyDeleted {
+        user_id: auth_user.id,
+        passkey_id: cred.id,
+    });
 
     crate::otel::add_event(
         "passkey_deleted",

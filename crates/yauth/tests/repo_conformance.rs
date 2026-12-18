@@ -800,6 +800,94 @@ fn passkey_create_find_delete() {
     });
 }
 
+#[cfg(feature = "passkey")]
+#[test]
+fn passkey_delete_all_for_user() {
+    shared_runtime().block_on(async {
+        for (name, repos) in test_backends().await {
+            let _span = helpers::otel::TestSpan::new("passkey_delete_all_for_user", name);
+            let uid_a = create_test_user(&repos, &unique("pk_del_all_a")).await;
+            let uid_b = create_test_user(&repos, &unique("pk_del_all_b")).await;
+
+            for label in ["key-1", "key-2"] {
+                repos
+                    .passkeys
+                    .create(domain::NewWebauthnCredential {
+                        id: Uuid::now_v7(),
+                        user_id: uid_a,
+                        name: label.into(),
+                        aaguid: None,
+                        device_name: None,
+                        credential: json!({"type": "public-key", "label": label}),
+                        created_at: now(),
+                    })
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: create passkey for user A: {e}"));
+            }
+            let b_cred_id = Uuid::now_v7();
+            repos
+                .passkeys
+                .create(domain::NewWebauthnCredential {
+                    id: b_cred_id,
+                    user_id: uid_b,
+                    name: "b-key".into(),
+                    aaguid: None,
+                    device_name: None,
+                    credential: json!({"type": "public-key", "label": "b-key"}),
+                    created_at: now(),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{name}: create passkey for user B: {e}"));
+
+            assert_eq!(
+                repos
+                    .passkeys
+                    .find_by_user_id(uid_a)
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: find user A before: {e}"))
+                    .len(),
+                2,
+                "{name}: user A should start with 2 credentials"
+            );
+
+            repos
+                .passkeys
+                .delete_all_for_user(uid_a)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: delete_all_for_user: {e}"));
+
+            let after_a = repos
+                .passkeys
+                .find_by_user_id(uid_a)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: find user A after: {e}"));
+            assert!(
+                after_a.is_empty(),
+                "{name}: user A should have 0 credentials after delete_all_for_user"
+            );
+
+            let after_b = repos
+                .passkeys
+                .find_by_user_id(uid_b)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: find user B after: {e}"));
+            assert_eq!(
+                after_b.len(),
+                1,
+                "{name}: user B credentials must be untouched"
+            );
+            assert_eq!(after_b[0].id, b_cred_id);
+
+            // Idempotent when the user already has zero credentials.
+            repos
+                .passkeys
+                .delete_all_for_user(uid_a)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: second delete_all_for_user: {e}"));
+        }
+    });
+}
+
 // ---------------------------------------------------------------------------
 // mfa: TotpRepository + BackupCodeRepository
 // ---------------------------------------------------------------------------
@@ -3440,6 +3528,578 @@ fn user_delete_cascades() {
                 );
             }
         }
+    });
+}
+
+#[test]
+fn user_delete_if_unverified() {
+    shared_runtime().block_on(async {
+        for (name, repos) in test_backends().await {
+            let _span = helpers::otel::TestSpan::new("user_delete_if_unverified", name);
+
+            // 1. Unverified user is deleted and cascades related rows.
+            let unverified_email = unique("del_unver");
+            let uid = create_test_user(&repos, &unverified_email).await;
+            #[cfg(feature = "email-password")]
+            {
+                repos
+                    .passwords
+                    .upsert(domain::NewPassword {
+                        user_id: uid,
+                        password_hash: format!("hash_{}", Uuid::now_v7()),
+                    })
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: upsert password: {e}"));
+                let token_hash = format!("ver_{}", Uuid::now_v7());
+                repos
+                    .email_verifications
+                    .create(domain::NewEmailVerification {
+                        id: Uuid::now_v7(),
+                        user_id: uid,
+                        token_hash: token_hash.clone(),
+                        expires_at: now() + Duration::hours(24),
+                        created_at: now(),
+                    })
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}: create verification: {e}"));
+            }
+
+            let deleted = repos
+                .users
+                .delete_if_unverified(uid)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: delete_if_unverified: {e}"));
+            assert!(deleted, "{name}: unverified user should be deleted");
+            assert!(
+                repos.users.find_by_id(uid).await.unwrap().is_none(),
+                "{name}: deleted user should be gone"
+            );
+            #[cfg(feature = "email-password")]
+            assert!(
+                repos
+                    .passwords
+                    .find_by_user_id(uid)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}: password should cascade on delete_if_unverified"
+            );
+
+            // Deleting a missing user returns false.
+            let deleted_again = repos
+                .users
+                .delete_if_unverified(uid)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: delete_if_unverified missing: {e}"));
+            assert!(!deleted_again, "{name}: missing user must return false");
+
+            // 2. Verified user is NOT deleted.
+            let verified_email = unique("del_ver");
+            let vid = create_test_user(&repos, &verified_email).await;
+            repos
+                .users
+                .update(
+                    vid,
+                    domain::UpdateUser {
+                        email_verified: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: verify user: {e}"));
+
+            let deleted_verified = repos
+                .users
+                .delete_if_unverified(vid)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: delete_if_unverified verified: {e}"));
+            assert!(
+                !deleted_verified,
+                "{name}: verified user must NOT be deleted by delete_if_unverified"
+            );
+            assert!(
+                repos.users.find_by_id(vid).await.unwrap().is_some(),
+                "{name}: verified user must still exist"
+            );
+        }
+    });
+}
+
+#[test]
+fn user_mark_verified_if_unverified() {
+    shared_runtime().block_on(async {
+        for (name, repos) in test_backends().await {
+            let _span = helpers::otel::TestSpan::new("user_mark_verified_if_unverified", name);
+
+            // 1. Unverified user with clear_display_name = true transitions and clears display_name.
+            let email1 = unique("mark_ver_clear");
+            let uid1 = create_test_user(&repos, &email1).await;
+            let transitioned = repos
+                .users
+                .mark_verified_if_unverified(uid1, true)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: mark_verified_if_unverified(clear=true): {e}"));
+            assert!(transitioned, "{name}: unverified user should transition");
+
+            let after1 = repos.users.find_by_id(uid1).await.unwrap().unwrap();
+            assert!(after1.email_verified, "{name}: email_verified must be true");
+            assert_eq!(
+                after1.display_name, None,
+                "{name}: display_name must be cleared when clear_display_name = true"
+            );
+
+            // 2. Calling again on an already-verified user returns false and preserves display_name.
+            repos
+                .users
+                .update(
+                    uid1,
+                    domain::UpdateUser {
+                        display_name: Some(Some("KeepVerified".into())),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let second = repos
+                .users
+                .mark_verified_if_unverified(uid1, true)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: second mark_verified_if_unverified: {e}"));
+            assert!(!second, "{name}: already-verified user must return false");
+            let still_kept = repos.users.find_by_id(uid1).await.unwrap().unwrap();
+            assert_eq!(
+                still_kept.display_name.as_deref(),
+                Some("KeepVerified"),
+                "{name}: already-verified display_name must not be cleared"
+            );
+
+            // 3. Unverified user with clear_display_name = false preserves display_name.
+            let email2 = unique("mark_ver_keep");
+            let uid2 = create_test_user(&repos, &email2).await;
+            let transitioned2 = repos
+                .users
+                .mark_verified_if_unverified(uid2, false)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{name}: mark_verified_if_unverified(clear=false): {e}")
+                });
+            assert!(
+                transitioned2,
+                "{name}: second unverified user should transition"
+            );
+            let after2 = repos.users.find_by_id(uid2).await.unwrap().unwrap();
+            assert!(after2.email_verified, "{name}: email_verified must be true");
+            assert_eq!(
+                after2.display_name.as_deref(),
+                Some("Test User"),
+                "{name}: display_name must be preserved when clear_display_name = false"
+            );
+
+            // 4. Nonexistent user returns false.
+            let missing = repos
+                .users
+                .mark_verified_if_unverified(Uuid::now_v7(), true)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: missing mark_verified_if_unverified: {e}"));
+            assert!(!missing, "{name}: missing user must return false");
+        }
+    });
+}
+
+#[cfg(feature = "email-password")]
+#[test]
+fn user_mark_verified_and_replace_password_if_unverified() {
+    shared_runtime().block_on(async {
+        for (name, repos) in test_backends().await {
+            let _span = helpers::otel::TestSpan::new(
+                "user_mark_verified_and_replace_password_if_unverified",
+                name,
+            );
+
+            // 1. Unverified user with an existing password transitions once,
+            // clears display_name, and replaces the password hash.
+            let email1 = unique("mark_ver_pwd");
+            let uid1 = create_test_user(&repos, &email1).await;
+            repos
+                .passwords
+                .upsert(domain::NewPassword {
+                    user_id: uid1,
+                    password_hash: "squatter_hash".into(),
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{name}: seed squatter password: {e}"));
+
+            let transitioned = repos
+                .users
+                .mark_verified_and_replace_password_if_unverified(
+                    uid1,
+                    true,
+                    Some("dead_hash".into()),
+                    &*repos.passwords,
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{name}: mark_verified_and_replace_password_if_unverified: {e}")
+                });
+            assert!(transitioned, "{name}: unverified user should transition");
+
+            let after1 = repos.users.find_by_id(uid1).await.unwrap().unwrap();
+            assert!(after1.email_verified, "{name}: email_verified must be true");
+            assert_eq!(
+                after1.display_name, None,
+                "{name}: display_name must be cleared"
+            );
+            let pwd1 = repos
+                .passwords
+                .find_by_user_id(uid1)
+                .await
+                .unwrap()
+                .expect("password row must still exist");
+            assert_eq!(
+                pwd1.password_hash, "dead_hash",
+                "{name}: pre-verification password must be replaced"
+            );
+
+            // 2. Calling again on an already-verified user returns false and
+            // leaves both display_name and the verified user's password alone.
+            repos
+                .users
+                .update(
+                    uid1,
+                    domain::UpdateUser {
+                        display_name: Some(Some("VerifiedOwner".into())),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            repos
+                .passwords
+                .upsert(domain::NewPassword {
+                    user_id: uid1,
+                    password_hash: "owner_real_hash".into(),
+                })
+                .await
+                .unwrap();
+
+            let second = repos
+                .users
+                .mark_verified_and_replace_password_if_unverified(
+                    uid1,
+                    true,
+                    Some("must_not_overwrite".into()),
+                    &*repos.passwords,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: second call on verified user: {e}"));
+            assert!(!second, "{name}: verified user must NOT transition again");
+            let still_owner = repos.users.find_by_id(uid1).await.unwrap().unwrap();
+            assert_eq!(
+                still_owner.display_name.as_deref(),
+                Some("VerifiedOwner"),
+                "{name}: verified display_name must be preserved"
+            );
+            let still_pwd = repos
+                .passwords
+                .find_by_user_id(uid1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                still_pwd.password_hash, "owner_real_hash",
+                "{name}: verified user's password must NOT be overwritten"
+            );
+
+            // 3. Unverified user with replacement_password_hash = None and
+            // clear_display_name = false preserves both display_name and password.
+            let email2 = unique("mark_ver_keep_pwd");
+            let uid2 = create_test_user(&repos, &email2).await;
+            repos
+                .passwords
+                .upsert(domain::NewPassword {
+                    user_id: uid2,
+                    password_hash: "keep_this_hash".into(),
+                })
+                .await
+                .unwrap();
+
+            let transitioned2 = repos
+                .users
+                .mark_verified_and_replace_password_if_unverified(
+                    uid2,
+                    false,
+                    None,
+                    &*repos.passwords,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: transition with None password: {e}"));
+            assert!(transitioned2, "{name}: second user should transition");
+            let after2 = repos.users.find_by_id(uid2).await.unwrap().unwrap();
+            assert!(after2.email_verified);
+            assert_eq!(after2.display_name.as_deref(), Some("Test User"));
+            assert_eq!(
+                repos
+                    .passwords
+                    .find_by_user_id(uid2)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .password_hash,
+                "keep_this_hash",
+                "{name}: password must stay intact when replacement_password_hash is None"
+            );
+
+            // 4. Unverified user WITHOUT a password row transitions cleanly
+            // without fabricating a password row.
+            let email3 = unique("mark_ver_no_pwd");
+            let uid3 = create_test_user(&repos, &email3).await;
+            let transitioned3 = repos
+                .users
+                .mark_verified_and_replace_password_if_unverified(
+                    uid3,
+                    true,
+                    Some("unused_replacement".into()),
+                    &*repos.passwords,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: transition passwordless user: {e}"));
+            assert!(transitioned3, "{name}: passwordless user should transition");
+            let after3 = repos.users.find_by_id(uid3).await.unwrap().unwrap();
+            assert!(after3.email_verified);
+            assert_eq!(after3.display_name, None);
+            assert!(
+                repos
+                    .passwords
+                    .find_by_user_id(uid3)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}: passwordless user must not gain a synthetic password row"
+            );
+
+            // 5. Missing user returns false.
+            let missing = repos
+                .users
+                .mark_verified_and_replace_password_if_unverified(
+                    Uuid::now_v7(),
+                    true,
+                    Some("dead_hash".into()),
+                    &*repos.passwords,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{name}: missing user: {e}"));
+            assert!(!missing, "{name}: missing user must return false");
+        }
+    });
+}
+
+#[cfg(all(feature = "email-password", feature = "seaorm-sqlite-backend"))]
+#[test]
+fn user_mark_verified_and_replace_password_rolls_back_on_password_error() {
+    shared_runtime().block_on(async {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+        use yauth::backends::seaorm_sqlite::SeaOrmSqliteBackend;
+
+        let mut opts = ConnectOptions::new("sqlite::memory:".to_string());
+        opts.max_connections(1).sqlx_logging(false);
+        let db = Database::connect(opts)
+            .await
+            .expect("connect isolated sqlite::memory:");
+        helpers::schema::setup_sqlite_schema_seaorm(&db).await;
+        let backend = SeaOrmSqliteBackend::from_connection(db.clone());
+        let repos = backend.repositories();
+
+        let email = unique("rollback_sqlite");
+        let uid = create_test_user(&repos, &email).await;
+        repos
+            .passwords
+            .upsert(domain::NewPassword {
+                user_id: uid,
+                password_hash: "squatter_hash".into(),
+            })
+            .await
+            .expect("seed squatter password");
+
+        // Force the password update inside the transaction to fail.
+        db.execute_unprepared(
+            "CREATE TRIGGER fail_password_update \
+             BEFORE UPDATE ON yauth_passwords \
+             BEGIN \
+                 SELECT RAISE(ABORT, 'injected password write failure'); \
+             END;",
+        )
+        .await
+        .expect("create sqlite fail trigger");
+
+        let err = repos
+            .users
+            .mark_verified_and_replace_password_if_unverified(
+                uid,
+                true,
+                Some("dead_hash".into()),
+                &*repos.passwords,
+            )
+            .await
+            .expect_err("password failure must abort the transaction");
+        assert!(
+            err.to_string().contains("injected password write failure"),
+            "unexpected error: {err}"
+        );
+
+        // Both writes must roll back together: user stays unverified with
+        // original display_name and original password.
+        let after_err = repos.users.find_by_id(uid).await.unwrap().unwrap();
+        assert!(
+            !after_err.email_verified,
+            "email_verified flip must roll back when password replacement fails"
+        );
+        assert_eq!(
+            after_err.display_name.as_deref(),
+            Some("Test User"),
+            "display_name clear must roll back when password replacement fails"
+        );
+        assert_eq!(
+            repos
+                .passwords
+                .find_by_user_id(uid)
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash,
+            "squatter_hash",
+            "password hash must roll back cleanly"
+        );
+
+        // Removing the failure lets the exact same operation succeed atomically.
+        db.execute_unprepared("DROP TRIGGER fail_password_update;")
+            .await
+            .expect("drop sqlite fail trigger");
+        let transitioned = repos
+            .users
+            .mark_verified_and_replace_password_if_unverified(
+                uid,
+                true,
+                Some("dead_hash".into()),
+                &*repos.passwords,
+            )
+            .await
+            .expect("retry succeeds once DB error clears");
+        assert!(transitioned);
+        let after_ok = repos.users.find_by_id(uid).await.unwrap().unwrap();
+        assert!(after_ok.email_verified);
+        assert_eq!(after_ok.display_name, None);
+        assert_eq!(
+            repos
+                .passwords
+                .find_by_user_id(uid)
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash,
+            "dead_hash"
+        );
+    });
+}
+
+#[cfg(all(feature = "email-password", feature = "seaorm-pg-backend"))]
+#[test]
+fn user_mark_verified_and_replace_password_pg_rolls_back_on_password_error() {
+    shared_runtime().block_on(async {
+        use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+        use yauth::backends::seaorm_pg::SeaOrmPgBackend;
+
+        let Ok(url) =
+            std::env::var("SEAORM_PG_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+        else {
+            return;
+        };
+
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(4).sqlx_logging(false);
+        let db = Database::connect(opts)
+            .await
+            .expect("connect seaorm_pg for rollback test");
+        helpers::schema::setup_pg_schema_seaorm(&db).await;
+        let backend = SeaOrmPgBackend::from_connection(db.clone());
+        let repos = backend.repositories();
+
+        let email = unique("rollback_pg");
+        let uid = create_test_user(&repos, &email).await;
+        repos
+            .passwords
+            .upsert(domain::NewPassword {
+                user_id: uid,
+                password_hash: "squatter_hash".into(),
+            })
+            .await
+            .expect("seed squatter password");
+
+        let suffix = uid.simple().to_string();
+        let fn_name = format!("fail_pwd_update_{suffix}");
+        let trig_name = format!("trg_fail_pwd_update_{suffix}");
+
+        db.execute_unprepared(&format!(
+            "CREATE FUNCTION {fn_name}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 IF NEW.user_id = '{uid}'::uuid THEN \
+                     RAISE EXCEPTION 'injected pg password write failure'; \
+                 END IF; \
+                 RETURN NEW; \
+             END; \
+             $$;"
+        ))
+        .await
+        .expect("create pg fail trigger function");
+        db.execute_unprepared(&format!(
+            "CREATE TRIGGER {trig_name} \
+             BEFORE UPDATE ON yauth_passwords \
+             FOR EACH ROW EXECUTE FUNCTION {fn_name}();"
+        ))
+        .await
+        .expect("create pg fail trigger");
+
+        let res = repos
+            .users
+            .mark_verified_and_replace_password_if_unverified(
+                uid,
+                true,
+                Some("dead_hash".into()),
+                &*repos.passwords,
+            )
+            .await;
+
+        let _ = db
+            .execute_unprepared(&format!(
+                "DROP TRIGGER IF EXISTS {trig_name} ON yauth_passwords;"
+            ))
+            .await;
+        let _ = db
+            .execute_unprepared(&format!("DROP FUNCTION IF EXISTS {fn_name}();"))
+            .await;
+
+        let err = res.expect_err("pg password failure must abort the transaction");
+        assert!(
+            err.to_string()
+                .contains("injected pg password write failure"),
+            "unexpected pg error: {err}"
+        );
+
+        let after_err = repos.users.find_by_id(uid).await.unwrap().unwrap();
+        assert!(
+            !after_err.email_verified,
+            "pg email_verified flip must roll back when password replacement fails"
+        );
+        assert_eq!(after_err.display_name.as_deref(), Some("Test User"));
+        assert_eq!(
+            repos
+                .passwords
+                .find_by_user_id(uid)
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash,
+            "squatter_hash"
+        );
     });
 }
 
