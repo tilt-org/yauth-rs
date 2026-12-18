@@ -2338,11 +2338,11 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
         }),
     )
     .await;
-    let (status, _, body) = run_oauth_login(&app, "okta", "203.0.113.80").await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.80").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "strict verified-email mode must reject email_verified: false: {body}"
+        "strict verified-email mode must reject email_verified: false"
     );
     assert!(
         state
@@ -2376,11 +2376,11 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
         }),
     )
     .await;
-    let (status, _, body) = run_oauth_login(&app, "okta", "203.0.113.81").await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.81").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "strict verified-email mode must reject omitted email_verified on unlisted provider: {body}"
+        "strict verified-email mode must reject omitted email_verified on unlisted provider"
     );
     assert!(
         state
@@ -2404,11 +2404,11 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
         }),
     )
     .await;
-    let (status, _, body) = run_oauth_login(&app, "entra", "203.0.113.82").await;
+    let (status, _, _) = run_oauth_login(&app, "entra", "203.0.113.82").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "explicit email_verified: false must be rejected even on trusted provider: {body}"
+        "explicit email_verified: false must be rejected even on trusted provider"
     );
     assert!(
         state
@@ -2435,7 +2435,7 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
     assert_eq!(
         status,
         StatusCode::OK,
-        "trusted provider omitting email_verified must succeed: {body}"
+        "trusted provider omitting email_verified must succeed"
     );
     assert_eq!(body["user"]["email_verified"], true);
 
@@ -2452,12 +2452,8 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
         }),
     )
     .await;
-    let (status, _, body) = run_oauth_login(&app, "okta", "203.0.113.84").await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "verified login must succeed: {body}"
-    );
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.84").await;
+    assert_eq!(status, StatusCode::OK, "verified login must succeed");
 
     mount_token_and_userinfo_with_token(
         &idp,
@@ -2471,11 +2467,11 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
         }),
     )
     .await;
-    let (status, _, body) = run_oauth_login(&app, "okta", "203.0.113.85").await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.85").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "returning login with email_verified: false must be rejected: {body}"
+        "returning login with email_verified: false must be rejected"
     );
     let stored_after_reject = state
         .repos
@@ -2542,11 +2538,11 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
         }),
     )
     .await;
-    let (status, _, body) = run_oauth_login(&app, "okta", "203.0.113.86").await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.86").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "unverified local user row must be rejected on returning OAuth login: {body}"
+        "unverified local user row must be rejected on returning OAuth login"
     );
     let legacy_after_reject = state
         .repos
@@ -2572,11 +2568,11 @@ async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returni
         }),
     )
     .await;
-    let (status, _, body) = run_oauth_login_post(&app, "okta", "203.0.113.87").await;
+    let (status, _, _) = run_oauth_login_post(&app, "okta", "203.0.113.87").await;
     assert_eq!(
         status,
         StatusCode::FORBIDDEN,
-        "POST callback must reject email_verified: false in strict mode: {body}"
+        "POST callback must reject email_verified: false in strict mode"
     );
     assert!(
         state
@@ -2653,6 +2649,16 @@ async fn adm02_oauth_accounts_enforce_user_provider_uniqueness_and_link_conflict
         .await
         .unwrap();
 
+    fn repo_result_kind(res: &Result<(), RepoError>) -> &'static str {
+        match res {
+            Ok(()) => "Ok",
+            Err(RepoError::Conflict(_)) => "Conflict",
+            Err(RepoError::NotFound) => "NotFound",
+            Err(RepoError::Internal(_)) => "Internal",
+            Err(RepoError::NotImplemented(_)) => "NotImplemented",
+        }
+    }
+
     let dup_user_provider = state
         .repos
         .oauth_accounts
@@ -2668,9 +2674,10 @@ async fn adm02_oauth_accounts_enforce_user_provider_uniqueness_and_link_conflict
             updated_at: now,
         })
         .await;
-    assert!(
-        matches!(dup_user_provider, Err(RepoError::Conflict(_))),
-        "second subject for same (user_id, provider) must fail with RepoError::Conflict, got {dup_user_provider:?}"
+    assert_eq!(
+        repo_result_kind(&dup_user_provider),
+        "Conflict",
+        "second subject for same (user_id, provider) must fail with RepoError::Conflict"
     );
 
     let dup_provider_sub = state
@@ -2688,9 +2695,10 @@ async fn adm02_oauth_accounts_enforce_user_provider_uniqueness_and_link_conflict
             updated_at: now,
         })
         .await;
-    assert!(
-        matches!(dup_provider_sub, Err(RepoError::Conflict(_))),
-        "duplicate (provider, provider_user_id) must fail with RepoError::Conflict, got {dup_provider_sub:?}"
+    assert_eq!(
+        repo_result_kind(&dup_provider_sub),
+        "Conflict",
+        "duplicate (provider, provider_user_id) must fail with RepoError::Conflict"
     );
 
     // Different provider for the same user is still permitted.

@@ -1172,6 +1172,16 @@ fn oauth_account_uniqueness_conflicts() {
                 .await
                 .unwrap_or_else(|e| panic!("{name}: initial create: {e}"));
 
+            fn repo_result_kind(res: &Result<(), RepoError>) -> &'static str {
+                match res {
+                    Ok(()) => "Ok",
+                    Err(RepoError::Conflict(_)) => "Conflict",
+                    Err(RepoError::NotFound) => "NotFound",
+                    Err(RepoError::Internal(_)) => "Internal",
+                    Err(RepoError::NotImplemented(_)) => "NotImplemented",
+                }
+            }
+
             // Second subject for the same (user_id, provider) must return Conflict.
             let dup_user_provider = repos
                 .oauth_accounts
@@ -1187,9 +1197,10 @@ fn oauth_account_uniqueness_conflicts() {
                     updated_at: n,
                 })
                 .await;
-            assert!(
-                matches!(dup_user_provider, Err(yauth::repo::RepoError::Conflict(_))),
-                "{name}: duplicate (user_id, provider) must return RepoError::Conflict, got {dup_user_provider:?}"
+            assert_eq!(
+                repo_result_kind(&dup_user_provider),
+                "Conflict",
+                "{name}: duplicate (user_id, provider) must return RepoError::Conflict"
             );
 
             // Same (provider, provider_user_id) for a different user must return Conflict.
@@ -1207,9 +1218,10 @@ fn oauth_account_uniqueness_conflicts() {
                     updated_at: n,
                 })
                 .await;
-            assert!(
-                matches!(dup_provider_sub, Err(yauth::repo::RepoError::Conflict(_))),
-                "{name}: duplicate (provider, provider_user_id) must return RepoError::Conflict, got {dup_provider_sub:?}"
+            assert_eq!(
+                repo_result_kind(&dup_provider_sub),
+                "Conflict",
+                "{name}: duplicate (provider, provider_user_id) must return RepoError::Conflict"
             );
         }
     });
