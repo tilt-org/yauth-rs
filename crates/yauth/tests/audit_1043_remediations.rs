@@ -55,10 +55,11 @@ use yauth::config::{
     OAuthProviderConfig, PasskeyConfig, YAuthConfig,
 };
 use yauth::domain::{
-    NewAccountLock, NewEmailVerification, NewMagicLink, NewOauthState, NewPasswordReset, NewUser,
-    NewWebauthnCredential, UpdateUser,
+    NewAccountLock, NewEmailVerification, NewMagicLink, NewOauthAccount, NewOauthState,
+    NewPasswordReset, NewUser, NewWebauthnCredential, UpdateUser,
 };
 use yauth::prelude::*;
+use yauth::repo::RepoError;
 
 struct TestCipher;
 
@@ -139,6 +140,23 @@ async fn build_app_with_trusted_email_providers(
     allow_oauth_email_linking: bool,
     trusted_email_providers: &[&str],
 ) -> (Router, YAuthState) {
+    build_app_with_oauth_options(
+        require_email_verification,
+        oauth_providers,
+        allow_oauth_email_linking,
+        trusted_email_providers,
+        false,
+    )
+    .await
+}
+
+async fn build_app_with_oauth_options(
+    require_email_verification: bool,
+    oauth_providers: Vec<OAuthProviderConfig>,
+    allow_oauth_email_linking: bool,
+    trusted_email_providers: &[&str],
+    oauth_require_verified_email: bool,
+) -> (Router, YAuthState) {
     let backend = InMemoryBackend::new();
     let mut builder = YAuthBuilder::new(
         backend,
@@ -186,7 +204,8 @@ async fn build_app_with_trusted_email_providers(
             .with_oauth(OAuthConfig {
                 providers: oauth_providers,
             })
-            .with_oauth_email_linking(allow_oauth_email_linking);
+            .with_oauth_email_linking(allow_oauth_email_linking)
+            .with_oauth_require_verified_email(oauth_require_verified_email);
         if !trusted_email_providers.is_empty() {
             builder =
                 builder.with_oauth_trusted_email_providers(trusted_email_providers.iter().copied());
@@ -2191,4 +2210,729 @@ async fn auth10_passkey_discoverable_rate_limit_is_per_ipv6_64_and_updates_crede
 
 fn urlencoding_simple(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// ADM-02: Strict verified-email OAuth gate & 1:1 (user_id, provider) uniqueness
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adm02_oauth_require_verified_email_blocks_unverified_signup_and_returning_login() {
+    let idp = MockServer::start().await;
+
+    let make_provider = |name: &str, userinfo_path: &str| OAuthProviderConfig {
+        name: name.to_string(),
+        client_id: "cid".to_string(),
+        client_secret: "csec".to_string(),
+        auth_url: format!("{}/authorize", idp.uri()),
+        token_url: format!("{}/token", idp.uri()),
+        userinfo_url: format!("{}{userinfo_path}", idp.uri()),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+        emails_url: None,
+    };
+
+    let providers = vec![
+        make_provider("okta", "/userinfo/okta"),
+        make_provider("entra", "/userinfo/entra"),
+    ];
+
+    let (app, state) = build_app_with_oauth_options(false, providers, true, &["entra"], true).await;
+
+    async fn run_oauth_login(
+        app: &Router,
+        provider: &str,
+        ip: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let (st, auth_headers, _) = send_raw(
+            app,
+            "GET",
+            &format!("/auth/oauth/{provider}/authorize"),
+            &[("x-viewer-ip", ip)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+        let loc = Url::parse(auth_headers["location"].to_str().unwrap()).unwrap();
+        let state_tok = loc
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        send_raw(
+            app,
+            "GET",
+            &format!("/auth/oauth/{provider}/callback?code=c&state={state_tok}"),
+            &[("cookie", &format!("yauth_oauth_state={state_tok}"))],
+            None,
+        )
+        .await
+    }
+
+    async fn run_oauth_login_post(
+        app: &Router,
+        provider: &str,
+        ip: &str,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let (st, auth_headers, _) = send_raw(
+            app,
+            "GET",
+            &format!("/auth/oauth/{provider}/authorize"),
+            &[("x-viewer-ip", ip)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+        let loc = Url::parse(auth_headers["location"].to_str().unwrap()).unwrap();
+        let state_tok = loc
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        send_raw(
+            app,
+            "POST",
+            &format!("/auth/oauth/{provider}/callback"),
+            &[("cookie", &format!("yauth_oauth_state={state_tok}"))],
+            Some(json!({ "code": "c", "state": state_tok })),
+        )
+        .await
+    }
+
+    async fn mount_token_and_userinfo_with_token(
+        idp: &MockServer,
+        path_str: &str,
+        access_token: &str,
+        userinfo: Value,
+    ) {
+        idp.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": access_token,
+                "token_type": "Bearer"
+            })))
+            .mount(idp)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(path_str.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(userinfo))
+            .mount(idp)
+            .await;
+    }
+
+    async fn mount_token_and_userinfo(idp: &MockServer, path_str: &str, userinfo: Value) {
+        mount_token_and_userinfo_with_token(idp, path_str, "tok-strict", userinfo).await;
+    }
+
+    // 1. Explicit email_verified: false on brand-new user -> 403, zero rows created.
+    mount_token_and_userinfo(
+        &idp,
+        "/userinfo/okta",
+        json!({
+            "sub": "okta-unverified-1",
+            "email": "unverified-strict@example.com",
+            "email_verified": false,
+            "name": "Unverified"
+        }),
+    )
+    .await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.80").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "strict verified-email mode must reject email_verified: false"
+    );
+    assert!(
+        state
+            .repos
+            .users
+            .find_by_email("unverified-strict@example.com")
+            .await
+            .unwrap()
+            .is_none(),
+        "rejected unverified login must not create a yauth_users row"
+    );
+    assert!(
+        state
+            .repos
+            .oauth_accounts
+            .find_by_provider_and_provider_user_id("okta", "okta-unverified-1")
+            .await
+            .unwrap()
+            .is_none(),
+        "rejected unverified login must not create a yauth_oauth_accounts row"
+    );
+
+    // 2. Omitted email_verified on unlisted provider -> 403, zero rows created.
+    mount_token_and_userinfo(
+        &idp,
+        "/userinfo/okta",
+        json!({
+            "sub": "okta-omitted-1",
+            "email": "omitted-strict@example.com",
+            "name": "Omitted"
+        }),
+    )
+    .await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.81").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "strict verified-email mode must reject omitted email_verified on unlisted provider"
+    );
+    assert!(
+        state
+            .repos
+            .users
+            .find_by_email("omitted-strict@example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Trusted provider ("entra") with explicit email_verified: false -> still 403.
+    mount_token_and_userinfo(
+        &idp,
+        "/userinfo/entra",
+        json!({
+            "sub": "entra-explicit-false",
+            "email": "entra-false-strict@example.com",
+            "email_verified": false,
+            "name": "Entra False"
+        }),
+    )
+    .await;
+    let (status, _, _) = run_oauth_login(&app, "entra", "203.0.113.82").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "explicit email_verified: false must be rejected even on trusted provider"
+    );
+    assert!(
+        state
+            .repos
+            .users
+            .find_by_email("entra-false-strict@example.com")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Trusted provider ("entra") omitting email_verified -> 200 with email_verified: true.
+    mount_token_and_userinfo(
+        &idp,
+        "/userinfo/entra",
+        json!({
+            "sub": "entra-omitted-ok",
+            "email": "entra-ok-strict@example.com",
+            "name": "Entra OK"
+        }),
+    )
+    .await;
+    let (status, _, body) = run_oauth_login(&app, "entra", "203.0.113.83").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "trusted provider omitting email_verified must succeed"
+    );
+    assert_eq!(body["user"]["email_verified"], true);
+
+    // 5. Standard provider with email_verified: true -> 200, then returning
+    // login whose IdP flips email_verified to false -> 403.
+    mount_token_and_userinfo(
+        &idp,
+        "/userinfo/okta",
+        json!({
+            "sub": "okta-verified-1",
+            "email": "verified-strict@example.com",
+            "email_verified": true,
+            "name": "Verified"
+        }),
+    )
+    .await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.84").await;
+    assert_eq!(status, StatusCode::OK, "verified login must succeed");
+
+    mount_token_and_userinfo_with_token(
+        &idp,
+        "/userinfo/okta",
+        "tok-rejected-unverified",
+        json!({
+            "sub": "okta-verified-1",
+            "email": "verified-strict@example.com",
+            "email_verified": false,
+            "name": "Verified"
+        }),
+    )
+    .await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.85").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "returning login with email_verified: false must be rejected"
+    );
+    let stored_after_reject = state
+        .repos
+        .oauth_accounts
+        .find_by_provider_and_provider_user_id("okta", "okta-verified-1")
+        .await
+        .unwrap()
+        .expect("existing oauth account");
+    assert_eq!(
+        stored_after_reject.access_token_enc.as_deref(),
+        Some("tok-strict"),
+        "rejected returning login must not overwrite stored OAuth tokens"
+    );
+
+    // 6. Pre-existing unverified yauth_users row already linked to an OAuth
+    // account must still be rejected in strict mode even if the IdP returns true.
+    let now = chrono::Utc::now().naive_utc();
+    let legacy_uid = Uuid::now_v7();
+    state
+        .repos
+        .users
+        .create(NewUser {
+            id: legacy_uid,
+            email: "legacy-unverified@example.com".to_string(),
+            display_name: Some("Legacy".to_string()),
+            email_verified: false,
+            role: "user".to_string(),
+            banned: false,
+            banned_reason: None,
+            banned_until: None,
+            suspended_at: None,
+            suspended_reason: None,
+            activates_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    state
+        .repos
+        .oauth_accounts
+        .create(NewOauthAccount {
+            id: Uuid::now_v7(),
+            user_id: legacy_uid,
+            provider: "okta".to_string(),
+            provider_user_id: "okta-legacy-unverified".to_string(),
+            access_token_enc: None,
+            refresh_token_enc: None,
+            created_at: now,
+            expires_at: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    mount_token_and_userinfo_with_token(
+        &idp,
+        "/userinfo/okta",
+        "tok-rejected-legacy",
+        json!({
+            "sub": "okta-legacy-unverified",
+            "email": "legacy-unverified@example.com",
+            "email_verified": true,
+            "name": "Legacy"
+        }),
+    )
+    .await;
+    let (status, _, _) = run_oauth_login(&app, "okta", "203.0.113.86").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "unverified local user row must be rejected on returning OAuth login"
+    );
+    let legacy_after_reject = state
+        .repos
+        .oauth_accounts
+        .find_by_provider_and_provider_user_id("okta", "okta-legacy-unverified")
+        .await
+        .unwrap()
+        .expect("legacy oauth account");
+    assert_eq!(
+        legacy_after_reject.access_token_enc, None,
+        "rejected unverified local user login must not write OAuth tokens"
+    );
+
+    // 7. POST callback enforces the same strict verified-email gate as GET.
+    mount_token_and_userinfo(
+        &idp,
+        "/userinfo/okta",
+        json!({
+            "sub": "okta-post-unverified",
+            "email": "post-unverified@example.com",
+            "email_verified": false,
+            "name": "Post Unverified"
+        }),
+    )
+    .await;
+    let (status, _, _) = run_oauth_login_post(&app, "okta", "203.0.113.87").await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "POST callback must reject email_verified: false in strict mode"
+    );
+    assert!(
+        state
+            .repos
+            .users
+            .find_by_email("post-unverified@example.com")
+            .await
+            .unwrap()
+            .is_none(),
+        "rejected POST callback must not create a yauth_users row"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adm02_oauth_accounts_enforce_user_provider_uniqueness_and_link_conflict() {
+    let idp = MockServer::start().await;
+
+    let provider = OAuthProviderConfig {
+        name: "mock".to_string(),
+        client_id: "cid".to_string(),
+        client_secret: "csec".to_string(),
+        auth_url: format!("{}/authorize", idp.uri()),
+        token_url: format!("{}/token", idp.uri()),
+        userinfo_url: format!("{}/userinfo", idp.uri()),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+        emails_url: None,
+    };
+    let (app, state) = build_app_with_oauth_options(false, vec![provider], true, &[], true).await;
+
+    let now = chrono::Utc::now().naive_utc();
+    let user_a = Uuid::now_v7();
+    let user_b = Uuid::now_v7();
+    for (uid, email) in [
+        (user_a, "alice-uniq@example.com"),
+        (user_b, "bob-uniq@example.com"),
+    ] {
+        state
+            .repos
+            .users
+            .create(NewUser {
+                id: uid,
+                email: email.to_string(),
+                display_name: None,
+                email_verified: true,
+                role: "user".to_string(),
+                banned: false,
+                banned_reason: None,
+                banned_until: None,
+                suspended_at: None,
+                suspended_reason: None,
+                activates_at: None,
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+            .unwrap();
+    }
+
+    // 1. Direct repo check: second (user_id, provider) returns RepoError::Conflict.
+    state
+        .repos
+        .oauth_accounts
+        .create(NewOauthAccount {
+            id: Uuid::now_v7(),
+            user_id: user_a,
+            provider: "mock".to_string(),
+            provider_user_id: "sub-a-1".to_string(),
+            access_token_enc: None,
+            refresh_token_enc: None,
+            created_at: now,
+            expires_at: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    fn repo_result_kind(res: &Result<(), RepoError>) -> &'static str {
+        match res {
+            Ok(()) => "Ok",
+            Err(RepoError::Conflict(_)) => "Conflict",
+            Err(RepoError::NotFound) => "NotFound",
+            Err(RepoError::Internal(_)) => "Internal",
+            Err(RepoError::NotImplemented(_)) => "NotImplemented",
+        }
+    }
+
+    let dup_user_provider = state
+        .repos
+        .oauth_accounts
+        .create(NewOauthAccount {
+            id: Uuid::now_v7(),
+            user_id: user_a,
+            provider: "mock".to_string(),
+            provider_user_id: "sub-a-2".to_string(),
+            access_token_enc: None,
+            refresh_token_enc: None,
+            created_at: now,
+            expires_at: None,
+            updated_at: now,
+        })
+        .await;
+    assert_eq!(
+        repo_result_kind(&dup_user_provider),
+        "Conflict",
+        "second subject for same (user_id, provider) must fail with RepoError::Conflict"
+    );
+
+    let dup_provider_sub = state
+        .repos
+        .oauth_accounts
+        .create(NewOauthAccount {
+            id: Uuid::now_v7(),
+            user_id: user_b,
+            provider: "mock".to_string(),
+            provider_user_id: "sub-a-1".to_string(),
+            access_token_enc: None,
+            refresh_token_enc: None,
+            created_at: now,
+            expires_at: None,
+            updated_at: now,
+        })
+        .await;
+    assert_eq!(
+        repo_result_kind(&dup_provider_sub),
+        "Conflict",
+        "duplicate (provider, provider_user_id) must fail with RepoError::Conflict"
+    );
+
+    // Different provider for the same user is still permitted.
+    state
+        .repos
+        .oauth_accounts
+        .create(NewOauthAccount {
+            id: Uuid::now_v7(),
+            user_id: user_a,
+            provider: "other-idp".to_string(),
+            provider_user_id: "sub-a-other".to_string(),
+            access_token_enc: None,
+            refresh_token_enc: None,
+            created_at: now,
+            expires_at: None,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+
+    // 2. Explicit `link:` callback rejects linking a second subject for an
+    // already-linked (user_id, provider) with 409 Conflict (not 500).
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-link-2",
+            "token_type": "Bearer"
+        })))
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "sub-a-second-link",
+            "email": "alice-uniq@example.com",
+            "email_verified": true,
+            "name": "Alice"
+        })))
+        .mount(&idp)
+        .await;
+
+    let link_state = "link-state-second-sub";
+    state
+        .repos
+        .oauth_states
+        .create(NewOauthState {
+            state: link_state.to_string(),
+            provider: "mock".to_string(),
+            redirect_url: Some(format!("link:{user_a}")),
+            expires_at: (chrono::Utc::now() + chrono::Duration::minutes(5)).naive_utc(),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+
+    let (status, _, body) = send_raw(
+        &app,
+        "GET",
+        &format!("/auth/oauth/mock/callback?code=c-link&state={link_state}"),
+        &[("cookie", &format!("yauth_oauth_state={link_state}"))],
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "explicit link: callback for already-linked (user_id, provider) must return 409: {body}"
+    );
+    let user_a_mock_links: Vec<_> = state
+        .repos
+        .oauth_accounts
+        .find_by_user_id(user_a)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.provider == "mock")
+        .collect();
+    assert_eq!(user_a_mock_links.len(), 1);
+    assert_eq!(user_a_mock_links[0].provider_user_id, "sub-a-1");
+
+    // 3. Concurrent callbacks racing to bind two different subjects to the
+    // same unlinked verified user (user_b): exactly one succeeds (200) and
+    // the loser returns 409 Conflict (never 500).
+    idp.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(|req: &wiremock::Request| {
+            let body = std::str::from_utf8(&req.body).unwrap_or("");
+            let tok = if body.contains("code=code-race-1") {
+                "tok-race-1"
+            } else {
+                "tok-race-2"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": tok,
+                "token_type": "Bearer"
+            }))
+        })
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(|req: &wiremock::Request| {
+            let auth = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let sub = if auth.contains("tok-race-1") {
+                "sub-bob-race-1"
+            } else {
+                "sub-bob-race-2"
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "sub": sub,
+                "email": "bob-uniq@example.com",
+                "email_verified": true,
+                "name": "Bob"
+            }))
+        })
+        .mount(&idp)
+        .await;
+
+    let mut race_states = Vec::new();
+    for ip in ["203.0.113.90", "203.0.113.91"] {
+        let (st, hdrs, _) = send_raw(
+            &app,
+            "GET",
+            "/auth/oauth/mock/authorize",
+            &[("x-viewer-ip", ip)],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+        let loc = Url::parse(hdrs["location"].to_str().unwrap()).unwrap();
+        let state_tok = loc
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        race_states.push(state_tok);
+    }
+
+    let uri1 = format!(
+        "/auth/oauth/mock/callback?code=code-race-1&state={}",
+        race_states[0]
+    );
+    let uri2 = format!(
+        "/auth/oauth/mock/callback?code=code-race-2&state={}",
+        race_states[1]
+    );
+    let cookie1 = format!("yauth_oauth_state={}", race_states[0]);
+    let cookie2 = format!("yauth_oauth_state={}", race_states[1]);
+    let h1 = [("cookie", cookie1.as_str())];
+    let h2 = [("cookie", cookie2.as_str())];
+    let ((st1, _, b1), (st2, _, b2)) = tokio::join!(
+        send_raw(&app, "GET", &uri1, &h1, None),
+        send_raw(&app, "GET", &uri2, &h2, None),
+    );
+    let mut statuses = [st1, st2];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::CONFLICT],
+        "concurrent link race must yield exactly one 200 and one 409 (never 500): ({st1}, {b1}) vs ({st2}, {b2})"
+    );
+    let bob_links = state
+        .repos
+        .oauth_accounts
+        .find_by_user_id(user_b)
+        .await
+        .unwrap();
+    assert_eq!(bob_links.len(), 1, "only one subject may bind to user_b");
+
+    // 4. POST callback also rejects a second subject claiming an already-linked
+    // user's email with 409 Conflict and leaves the existing link untouched.
+    idp.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "tok-post-conflict",
+            "token_type": "Bearer"
+        })))
+        .mount(&idp)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/userinfo"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sub": "sub-a-post-hijack",
+            "email": "alice-uniq@example.com",
+            "email_verified": true,
+            "name": "Hijacker"
+        })))
+        .mount(&idp)
+        .await;
+    let (st, hdrs, _) = send_raw(
+        &app,
+        "GET",
+        "/auth/oauth/mock/authorize",
+        &[("x-viewer-ip", "203.0.113.92")],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
+    let loc = Url::parse(hdrs["location"].to_str().unwrap()).unwrap();
+    let post_state = loc
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let (status, _, body) = send_raw(
+        &app,
+        "POST",
+        "/auth/oauth/mock/callback",
+        &[("cookie", &format!("yauth_oauth_state={post_state}"))],
+        Some(json!({ "code": "c-post", "state": post_state })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "POST callback for a second subject claiming an already-linked user must return 409: {body}"
+    );
+    let user_a_mock_links: Vec<_> = state
+        .repos
+        .oauth_accounts
+        .find_by_user_id(user_a)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.provider == "mock")
+        .collect();
+    assert_eq!(user_a_mock_links.len(), 1);
+    assert_eq!(user_a_mock_links[0].provider_user_id, "sub-a-1");
 }

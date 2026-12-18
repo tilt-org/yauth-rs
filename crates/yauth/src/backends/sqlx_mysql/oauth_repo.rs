@@ -2,7 +2,7 @@ use chrono::NaiveDateTime;
 use sqlx::MySqlPool;
 use uuid::Uuid;
 
-use crate::backends::sqlx_common::{sqlx_err, str_to_uuid};
+use crate::backends::sqlx_common::{sqlx_conflict, sqlx_err, str_to_uuid};
 use crate::domain;
 use crate::repo::{OauthAccountRepository, OauthStateRepository, RepoFuture, sealed};
 
@@ -136,7 +136,7 @@ impl OauthAccountRepository for SqlxMysqlOauthAccountRepo {
             )
             .execute(&self.pool)
             .await
-            .map_err(sqlx_err)?;
+            .map_err(sqlx_conflict)?;
             Ok(())
         })
     }

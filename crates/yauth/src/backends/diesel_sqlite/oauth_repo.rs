@@ -1,7 +1,7 @@
 use super::SqlitePool;
 use super::models::*;
 use super::schema::*;
-use crate::backends::diesel_common::{diesel_err, get_conn};
+use crate::backends::diesel_common::{diesel_conflict_sqlite, diesel_err, get_conn};
 use crate::domain;
 use crate::repo::{OauthAccountRepository, OauthStateRepository, RepoFuture, sealed};
 use diesel::prelude::*;
@@ -146,7 +146,7 @@ impl OauthAccountRepository for SqliteOauthAccountRepo {
             .bind::<diesel::sql_types::Text, _>(&id).bind::<diesel::sql_types::Text, _>(&uid).bind::<diesel::sql_types::Text, _>(&p).bind::<diesel::sql_types::Text, _>(&pu)
             .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(&at).bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(&rt)
             .bind::<diesel::sql_types::Text, _>(&ca).bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(&ea).bind::<diesel::sql_types::Text, _>(&ua)
-            .execute(&mut *c).await.map_err(diesel_err)?;
+            .execute(&mut *c).await.map_err(diesel_conflict_sqlite)?;
             Ok(())
         })
     }

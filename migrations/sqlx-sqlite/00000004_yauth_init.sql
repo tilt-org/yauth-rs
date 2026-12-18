@@ -199,6 +199,8 @@ CREATE TABLE IF NOT EXISTS yauth_oauth_accounts (
     expires_at TEXT,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE UNIQUE INDEX IF NOT EXISTS yauth_oauth_accounts_provider_user_id_key ON yauth_oauth_accounts (provider, provider_user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS yauth_oauth_accounts_user_provider_key ON yauth_oauth_accounts (user_id, provider);
 
 -- JWT refresh tokens with rotation family tracking.
 CREATE TABLE IF NOT EXISTS yauth_refresh_tokens (

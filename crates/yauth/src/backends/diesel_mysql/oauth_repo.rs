@@ -1,7 +1,7 @@
 use super::MysqlPool;
 use super::models::*;
 use super::schema::*;
-use crate::backends::diesel_common::{diesel_err, get_conn};
+use crate::backends::diesel_common::{diesel_conflict_mysql, diesel_err, get_conn};
 use crate::domain;
 use crate::repo::{OauthAccountRepository, OauthStateRepository, RepoFuture, sealed};
 use diesel::prelude::*;
@@ -108,7 +108,7 @@ impl OauthAccountRepository for MysqlOauthAccountRepo {
             .bind::<diesel::sql_types::Datetime, _>(&ua)
             .execute(&mut *c)
             .await
-            .map_err(diesel_err)?;
+            .map_err(diesel_conflict_mysql)?;
             Ok(())
         })
     }

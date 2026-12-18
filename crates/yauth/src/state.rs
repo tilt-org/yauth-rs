@@ -43,6 +43,12 @@ pub struct YAuthState {
     /// [`crate::YAuthBuilder::with_oauth_trusted_email_providers`].
     #[cfg(feature = "oauth")]
     pub oauth_trusted_email_providers: std::collections::HashSet<String>,
+    /// Whether all OAuth logins (including brand-new user creation and
+    /// returning-subject logins) require a verified email address (ADM-02).
+    /// Defaults to `false` for backward compatibility; enable via
+    /// [`crate::YAuthBuilder::with_oauth_require_verified_email(true)`].
+    #[cfg(feature = "oauth")]
+    pub oauth_require_verified_email: bool,
     #[cfg(feature = "magic-link")]
     pub magic_link_config: crate::config::MagicLinkConfig,
     #[cfg(feature = "oauth2-server")]

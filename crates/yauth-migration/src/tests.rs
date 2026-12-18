@@ -711,3 +711,43 @@ fn dialect_from_str() {
     assert_eq!("mariadb".parse::<Dialect>().unwrap(), Dialect::Mysql);
     assert!("baddb".parse::<Dialect>().is_err());
 }
+
+#[test]
+fn oauth_accounts_unique_indexes_emitted_for_all_dialects_and_custom_prefix() {
+    let schema = collect_schema_for_plugins(&["oauth".to_string()], "yauth_").unwrap();
+
+    let pg = generate_postgres_ddl(&schema);
+    assert!(pg.contains(
+        "CREATE UNIQUE INDEX IF NOT EXISTS yauth_oauth_accounts_provider_user_id_key ON yauth_oauth_accounts (provider, provider_user_id);"
+    ));
+    assert!(pg.contains(
+        "CREATE UNIQUE INDEX IF NOT EXISTS yauth_oauth_accounts_user_provider_key ON yauth_oauth_accounts (user_id, provider);"
+    ));
+
+    let sqlite = generate_sqlite_ddl(&schema);
+    assert!(sqlite.contains(
+        "CREATE UNIQUE INDEX IF NOT EXISTS yauth_oauth_accounts_provider_user_id_key ON yauth_oauth_accounts (provider, provider_user_id);"
+    ));
+    assert!(sqlite.contains(
+        "CREATE UNIQUE INDEX IF NOT EXISTS yauth_oauth_accounts_user_provider_key ON yauth_oauth_accounts (user_id, provider);"
+    ));
+
+    let mysql = generate_mysql_ddl(&schema);
+    assert!(mysql.contains(
+        "UNIQUE KEY `yauth_oauth_accounts_provider_user_id_key` (`provider`, `provider_user_id`)"
+    ));
+    assert!(
+        mysql.contains(
+            "UNIQUE KEY `yauth_oauth_accounts_user_provider_key` (`user_id`, `provider`)"
+        )
+    );
+
+    let prefixed = collect_schema_for_plugins(&["oauth".to_string()], "custom_").unwrap();
+    let pg_prefixed = generate_postgres_ddl(&prefixed);
+    assert!(pg_prefixed.contains(
+        "CREATE UNIQUE INDEX IF NOT EXISTS custom_oauth_accounts_provider_user_id_key ON custom_oauth_accounts (provider, provider_user_id);"
+    ));
+    assert!(pg_prefixed.contains(
+        "CREATE UNIQUE INDEX IF NOT EXISTS custom_oauth_accounts_user_provider_key ON custom_oauth_accounts (user_id, provider);"
+    ));
+}

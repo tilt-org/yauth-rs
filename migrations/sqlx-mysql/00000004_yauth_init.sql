@@ -207,6 +207,8 @@ CREATE TABLE IF NOT EXISTS `yauth_oauth_accounts` (
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     `expires_at` DATETIME,
     `updated_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY `yauth_oauth_accounts_provider_user_id_key` (`provider`, `provider_user_id`),
+    UNIQUE KEY `yauth_oauth_accounts_user_provider_key` (`user_id`, `provider`),
     FOREIGN KEY (`user_id`) REFERENCES `yauth_users`(`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 

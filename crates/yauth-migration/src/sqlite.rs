@@ -129,6 +129,17 @@ fn generate_create_table(table: &TableDef) -> String {
         }
     }
 
+    // Explicit table indexes (composite unique constraints, etc.).
+    for idx in &table.indices {
+        let unique = if idx.unique { "UNIQUE " } else { "" };
+        let cols = idx.columns.join(", ");
+        sql.push_str(&format!(
+            "CREATE {unique}INDEX IF NOT EXISTS {name} ON {table} ({cols});\n",
+            name = idx.name,
+            table = table.name,
+        ));
+    }
+
     sql
 }
 

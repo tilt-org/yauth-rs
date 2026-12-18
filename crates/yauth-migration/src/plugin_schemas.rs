@@ -142,7 +142,17 @@ pub fn oauth_schema() -> Vec<TableDef> {
             .column(ColumnDef::new("refresh_token_enc", ColumnType::Varchar).nullable())
             .column(ColumnDef::new("created_at", ColumnType::DateTime).default("now()"))
             .column(ColumnDef::new("expires_at", ColumnType::DateTime).nullable())
-            .column(ColumnDef::new("updated_at", ColumnType::DateTime).default("now()")),
+            .column(ColumnDef::new("updated_at", ColumnType::DateTime).default("now()"))
+            .index(IndexDef {
+                name: "yauth_oauth_accounts_provider_user_id_key".to_string(),
+                columns: vec!["provider".to_string(), "provider_user_id".to_string()],
+                unique: true,
+            })
+            .index(IndexDef {
+                name: "yauth_oauth_accounts_user_provider_key".to_string(),
+                columns: vec!["user_id".to_string(), "provider".to_string()],
+                unique: true,
+            }),
         TableDef::new("yauth_oauth_states")
             .description("OAuth CSRF state tokens. Consumed on callback.")
             .column(ColumnDef::new("state", ColumnType::Varchar).primary_key())
