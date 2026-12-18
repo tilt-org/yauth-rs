@@ -385,26 +385,17 @@ async fn register_and_login(app: &Router, email: &str) -> (Uuid, String) {
     assert_eq!(status, StatusCode::CREATED, "register: {body}");
     let user_id: Uuid = body["user"]["id"].as_str().unwrap().parse().unwrap();
 
+    let cookie = login_cookie(app, email).await;
+    (user_id, cookie)
+}
+
+async fn login_cookie(app: &Router, email: &str) -> String {
     let (status, headers, body) = send(
         app,
         "POST",
         "/auth/login",
         None,
         Some(json!({ "email": email, "password": PASSWORD })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "login: {body}");
-    let cookie = session_cookie(&headers).expect("session cookie");
-    (user_id, cookie)
-}
-
-async fn login_cookie(app: &Router, email: &str, password: &str) -> String {
-    let (status, headers, body) = send(
-        app,
-        "POST",
-        "/auth/login",
-        None,
-        Some(json!({ "email": email, "password": password })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "login: {body}");
@@ -493,7 +484,7 @@ async fn cross_session_register_finish_is_rejected_without_consuming_victim_chal
     let (app, _state, events) = build_app(true).await;
     let email = "session-bind@example.com";
     let (user_id, session_a) = register_and_login(&app, email).await;
-    let session_b = login_cookie(&app, email, PASSWORD).await;
+    let session_b = login_cookie(&app, email).await;
     assert_ne!(session_a, session_b);
 
     // Session A begins registration.
